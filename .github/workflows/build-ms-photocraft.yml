@@ -1,0 +1,128 @@
+name: Build MS-PhotoCraft (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a draft GitHub Release with MS-PhotoCraft.exe attached"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional tag name when create_release is true (e.g. ms-studio-v1)"
+        type: string
+        default: "ms-studio-latest"
+      include_heif:
+        description: "Build with --features heif (HEIC/HEIF image decoding)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ms-photocraft-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build MS-PhotoCraft.exe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    env:
+      CARGO_TERM_COLOR: always
+      PHOTOCRAFT_BUILD_CHANNEL: stable
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (1.95+)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ms-photocraft-win-x64
+
+      - name: Set build metadata
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+          "PHOTOCRAFT_BUILD_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "PHOTOCRAFT_BUILD_DATE=$date" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build MS-PhotoCraft desktop binary (release)
+        shell: pwsh
+        run: |
+          $features = @()
+          if ("${{ inputs.include_heif }}" -eq "true") {
+            $features = @("--features", "heif")
+          }
+          cargo build --release --locked -p photocraft --target x86_64-pc-windows-msvc @features
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+
+      - name: Stage MS-PhotoCraft.exe and license notices
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "ms-photocraft-win-x64"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $src = "target/x86_64-pc-windows-msvc/release/photocraft.exe"
+          if (-not (Test-Path -LiteralPath $src)) {
+            throw "Expected binary not found at $src"
+          }
+          Copy-Item -LiteralPath $src -Destination (Join-Path $stage "MS-PhotoCraft.exe")
+
+          foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md")) {
+            if (Test-Path -LiteralPath $doc) {
+              Copy-Item -LiteralPath $doc -Destination (Join-Path $stage $doc)
+            }
+          }
+
+          $readme = @"
+          MS-PhotoCraft (Windows x64)
+          ===========================
+          Built from branch: ${{ github.ref_name }}
+          Commit: $env:PHOTOCRAFT_BUILD_SHA
+          Date: $env:PHOTOCRAFT_BUILD_DATE
+
+          Quick Install:
+          1. Copy MS-PhotoCraft.exe into E:\Programs\PhotoCraft-Mobde3\
+          2. Run launch-photocraft-mcp.bat (auto-detects MS-PhotoCraft.exe and starts port 8080 + --control 7878).
+          3. Keep portable.txt and CRAFT_FONT_STORE intact for full isolation and Arabic UI fonts.
+          "@
+          Set-Content -Path (Join-Path $stage "INSTALL_MS_STUDIO.txt") -Value $readme -Encoding UTF8
+
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip") -Force
+          Get-Item (Join-Path $stage "MS-PhotoCraft.exe"), (Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip") | Format-Table Name, Length
+
+      - name: Upload MS-PhotoCraft.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MS-PhotoCraft-win-x64
+          path: |
+            ${{ runner.temp }}/ms-photocraft-win-x64/MS-PhotoCraft.exe
+            ${{ runner.temp }}/MS-PhotoCraft-win-x64.zip
+          retention-days: 30
+
+      - name: Publish draft GitHub Release (optional)
+        if: inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "ms-studio-latest" }
+          $zip = Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip"
+          $exe = Join-Path $env:RUNNER_TEMP "ms-photocraft-win-x64/MS-PhotoCraft.exe"
+          gh release create $tag $zip $exe `
+            --draft `
+            --title "MS-PhotoCraft ($tag)" `
+            --notes "Windows x64 build with native MS Studio Panel from branch ${{ github.ref_name }} ($env:PHOTOCRAFT_BUILD_SHA)." `
+            --target $env:PHOTOCRAFT_BUILD_SHA
