@@ -523,6 +523,8 @@ pub struct PhotocraftApp {
     control: Option<craft::automation::ControlChannel>,
     /// Window › Agent's conversation and agent thread (`agent_panel`).
     agent: agent_panel::Agent,
+    /// Native right-hand MS Studio Panel state and async HTTP bridge (`panels::ms_studio_panel`).
+    pub(crate) ms_studio: panels::ms_studio_panel::MsStudioState,
     /// Help › Performance Report… (`perf_report`).
     #[cfg(not(target_arch = "wasm32"))]
     perf_report: perf_report::PerfReport,

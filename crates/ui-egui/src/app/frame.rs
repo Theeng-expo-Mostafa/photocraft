@@ -100,6 +100,7 @@ impl PhotocraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.drain_control(ctx);
         crate::agent_panel::tick(self, ctx);
+        crate::panels::ms_studio_panel::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::perf_report::tick(self, ctx);
         view_cmds::leave_full_screen_without_document(self);

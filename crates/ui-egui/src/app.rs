@@ -118,6 +118,7 @@ impl PhotocraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             control: None,
             agent: Default::default(),
+            ms_studio: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             perf_report: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

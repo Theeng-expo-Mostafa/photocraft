@@ -992,6 +992,13 @@ fn ui_fonts(ctx: &egui::Context, ui_language: &str) -> UiFonts<'static> {
     add("Inter-SemiBold", bundled(photocraft_text::fonts::INTER_SEMIBOLD.as_slice()), std::slice::from_ref(&semibold));
     add("JetBrainsMono", bundled(photocraft_text::fonts::JETBRAINS_MONO_REGULAR.as_slice()), std::slice::from_ref(&monospace));
     add("Inter", bundled(photocraft_text::fonts::INTER_REGULAR.as_slice()), &[proportional.clone(), medium.clone(), semibold.clone()]);
+    if let Some((arabic_name, arabic_bytes)) = crate::panels::ms_studio_panel::arabic::ui_arabic_font_bytes() {
+        faces.push((
+            arabic_name.to_owned(),
+            FontData::from_owned(arabic_bytes),
+            vec![proportional.clone(), medium.clone(), semibold.clone(), monospace.clone()],
+        ));
+    }
     // The monochrome emoji face egui's `default_fonts` would add; the last resort after the system fonts.
     let mut emoji = Emoji::default();
     emoji.monochrome = craft::ui::fonts::noto_emoji();

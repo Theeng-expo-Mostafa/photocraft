@@ -286,6 +286,11 @@ pub(crate) static PANELS: &[PanelEntry] = &[
     // Window › Agent docks at the foot of the expanded column (`full_layout`); it lays out and scrolls its own
     // conversation.
     panel(crate::agent_panel::PANEL, || tl!("Agent").to_string(), "robot", 160.0, crate::agent_panel::body),
+    // Window › MS Studio Panel docks in its own smart right-hand column beside the canvas without covering it.
+    PanelEntry {
+        min: [260.0, 240.0],
+        ..panel(super::ms_studio_panel::PANEL, || "MS Studio Panel".to_owned(), "sparkles", 240.0, super::ms_studio_panel::body)
+    },
     floating("measurementLog", || tl!("Measurement Log").to_string(), "ruler", [620.0, 320.0], crate::tools::analysis::log_panel::body),
 ];
 
@@ -470,6 +475,8 @@ pub(crate) const STYLE_GROUP: [&str; 2] = ["paragraphStyles", "characterStyles"]
 /// so every closed panel keeps the place it comes back to.
 fn full_layout() -> Layout<String> {
     let toolbar = Column::new(vec![Group::new(vec![TOOLBAR.to_owned()], 0)]).with_steps(1);
+    // Dedicated right-hand smart column for MS Studio Panel beside the standard tool panels.
+    let ms_studio = Column::new(vec![Group::new(vec![super::ms_studio_panel::PANEL.to_owned()], 0)]);
     // Window › Agent's place, at the foot of the expanded column; no built-in workspace shows it.
     let agent = Group::new(vec![crate::agent_panel::PANEL.to_owned()], 0);
     let expanded = Column::new(EXPANDED_GROUPS.iter().map(|key| workspace_group(key)).chain(std::iter::once(agent)).collect());
@@ -478,7 +485,7 @@ fn full_layout() -> Layout<String> {
     let icons = Column::new(icon_groups.chain(std::iter::once(styles)).collect()).with_iconic(true);
     let canvas =
         Node::split(Axis::Y, SplitSize::FixedSecond(TIMELINE_HEIGHT), Node::tabs(vec![CANVAS.to_owned()], 0), Node::tabs(vec!["timeline".to_owned()], 0));
-    let beside = Node::split(Axis::X, SplitSize::Ratio(0.8), canvas, Node::dock(DockEdge::End, vec![expanded, icons]));
+    let beside = Node::split(Axis::X, SplitSize::Ratio(0.75), canvas, Node::dock(DockEdge::End, vec![ms_studio, expanded, icons]));
     let root = Node::split(Axis::X, SplitSize::FixedFirst(TOOLBAR_DOCK_WIDTH), Node::dock(DockEdge::Start, vec![toolbar]), beside);
     // Ids from the table order, so the built-in layout's windows are the same on every build of it.
     let floating = PANELS
@@ -509,6 +516,9 @@ fn preset_panels(name: &str) -> Vec<&'static str> {
     shown.extend(
         LEGACY_GROUPS.iter().filter(|(key, _)| groups.contains(key)).flat_map(|(_, panels)| panels.iter().copied()).filter(|panel| *panel != "brushSettings"),
     );
+    if !matches!(name, "Photography" | "Painting" | "Graphic and Web" | "Pixel Art" | "Motion") {
+        shown.push(super::ms_studio_panel::PANEL);
+    }
     if name == "Motion" {
         shown.push("timeline");
     }

@@ -88,6 +88,7 @@ mod layers_row_click_channel_tests;
 pub(crate) mod layers_tree;
 pub(super) mod mask_props_ui;
 pub mod mask_thumbs_ui;
+pub(crate) mod ms_studio_panel;
 #[cfg(test)]
 mod narrow_options_bar_icons_tests;
 mod navigator;
