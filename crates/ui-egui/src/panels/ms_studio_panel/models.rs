@@ -197,9 +197,12 @@ pub(crate) struct ConnectionConfig {
 
 impl ConnectionConfig {
     pub(crate) fn initial() -> Self {
+        fn port(key: &str, default: u16) -> u16 {
+            std::env::var(key).ok().and_then(|s| s.parse().ok()).filter(|p| *p > 0).unwrap_or(default)
+        }
         Self {
-            studio_url: "http://127.0.0.1:8080".to_owned(),
-            control_port: 7878,
+            studio_url: format!("http://127.0.0.1:{}", port("STUDIO_PANEL_PORT", 8080)),
+            control_port: port("PHOTOCRAFT_CONTROL_PORT", 7878),
             engine: ChatEngineKind::LocalMcp,
             preset_id: "local-mcp".to_owned(),
             provider: "local".to_owned(),

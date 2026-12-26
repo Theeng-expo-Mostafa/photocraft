@@ -151,7 +151,7 @@ pub(super) fn draw_recipes_tab(state: &mut MsStudioState, ui: &mut Ui) {
         ui.strong(format!("{} ({})", shape_arabic("الوصفات الجاهزة"), recipes.len()));
         ui.add_space(2.0);
         if recipes.is_empty() {
-            ui.weak(shape_arabic("لا توجد وصفات محمّلة — تأكد من تشغيل 8080."));
+            ui.weak(shape_arabic("لا توجد وصفات محمّلة — تأكد من تشغيل الخادم."));
         }
         for recipe in &recipes {
             if !query.is_empty() && !recipe.name.to_ascii_lowercase().contains(&query) && !recipe.description.to_ascii_lowercase().contains(&query) {
@@ -296,8 +296,8 @@ fn draw_palette_bar(ui: &mut Ui, c60: &str, c30: &str, c10: &str) {
 pub(super) fn draw_settings_tab(state: &mut MsStudioState, ui: &mut Ui) {
     ScrollArea::vertical().id_salt("ms_studio_settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.strong(shape_arabic("حالة الاتصال"));
-        status_row(ui, "Studio Panel (8080)", state.studio_online);
-        status_row(ui, "PhotoCraft Control (7878)", state.control_online);
+        status_row(ui, "Studio Panel", state.studio_online);
+        status_row(ui, &format!("PhotoCraft Control ({})", state.config.control_port), state.control_online);
         if state.studio_online {
             ui.small(format!("Mode: {} | Tools: {} | RSS: {:.0} MB", state.health.mode, state.health.tool_count, state.health.memory.rss_mb));
         }

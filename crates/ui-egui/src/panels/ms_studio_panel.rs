@@ -284,7 +284,7 @@ fn draw_header(state: &mut MsStudioState, ui: &mut egui::Ui) {
             ui.spinner();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let badge = if state.studio_online { shape_arabic("متصل 8080") } else { shape_arabic("غير متصل 8080") };
+            let badge = if state.studio_online { shape_arabic("متصل") } else { shape_arabic("غير متصل") };
             let color = if state.studio_online { egui::Color32::from_rgb(46, 204, 113) } else { egui::Color32::from_rgb(231, 76, 60) };
             ui.colored_label(color, badge);
         });
@@ -298,7 +298,7 @@ fn draw_offline_notice(state: &mut MsStudioState, ui: &mut egui::Ui) {
             ui.set_width(ui.available_width());
             ui.colored_label(
                 egui::Color32::from_rgb(255, 195, 185),
-                shape_arabic("خادم الاستوديو على 127.0.0.1:8080 غير متاح حالياً — شغّل launch-photocraft-mcp.bat"),
+                shape_arabic("خادم الاستوديو غير متاح حالياً — شغّل launch-photocraft-mcp.bat"),
             );
             if ui.small_button(shape_arabic("إعادة المحاولة")).clicked() {
                 state.request_sync();

@@ -1,6 +1,6 @@
 //! Arabic typography helpers for egui: open-source Arabic UI font fallback discovery
 //! (`CRAFT_FONT_STORE`, executable-relative `fonts/`, and OS fallbacks) and lightweight
-//! zero-dependency Arabic contextual glyph shaping + BiDi visual line reordering.
+//! zero-dependency Arabic contextual glyph shaping in logical order.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -141,7 +141,7 @@ fn is_valid_font_blob(bytes: &[u8]) -> bool {
 }
 
 /// Shapes Arabic letters into Unicode Presentation Forms-B (connected contextual glyphs +
-/// Lam-Alef ligatures) and reorders mixed RTL/LTR lines for clean visual rendering in egui.
+/// Lam-Alef ligatures) in logical order. The pinned egui performs BiDi layout.
 pub(crate) fn shape_arabic(input: &str) -> String {
     if !input.chars().any(is_arabic_char) {
         return input.to_owned();
@@ -160,8 +160,7 @@ fn shape_line(line: &str) -> String {
     if !line.chars().any(is_arabic_char) {
         return line.to_owned();
     }
-    let shaped_chars = shape_contextual_forms(line);
-    reorder_rtl_line(&shaped_chars)
+    shape_contextual_forms(line).into_iter().collect()
 }
 
 #[derive(Clone, Copy)]
@@ -319,58 +318,6 @@ fn shape_contextual_forms(line: &str) -> Vec<char> {
     shaped
 }
 
-fn is_ltr_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '/' | '_' | '-' | '#' | '@' | '+' | '=')
-}
-
-fn mirror_bracket(ch: char) -> char {
-    match ch {
-        '(' => ')',
-        ')' => '(',
-        '[' => ']',
-        ']' => '[',
-        '{' => '}',
-        '}' => '{',
-        '<' => '>',
-        '>' => '<',
-        _ => ch,
-    }
-}
-
-/// Visual RTL line reordering that keeps embedded Latin/URL/number tokens readable LTR
-/// while reversing Arabic/neutral spans for egui's left-to-right glyph painter.
-fn reorder_rtl_line(chars: &[char]) -> String {
-    let mut runs: Vec<(bool, Vec<char>)> = Vec::new();
-    let mut idx = 0;
-    while idx < chars.len() {
-        if chars[idx].is_ascii_alphanumeric() {
-            let start = idx;
-            while idx < chars.len() && is_ltr_token_char(chars[idx]) {
-                idx += 1;
-            }
-            // Trim trailing punctuation that belongs to surrounding Arabic prose.
-            while idx > start + 1 && matches!(chars[idx - 1], '.' | ':' | '-' | '+') {
-                idx -= 1;
-            }
-            runs.push((false, chars[start..idx].to_vec()));
-        } else {
-            let start = idx;
-            while idx < chars.len() && !chars[idx].is_ascii_alphanumeric() {
-                idx += 1;
-            }
-            let rtl_chunk: Vec<char> = chars[start..idx].iter().rev().map(|&c| mirror_bracket(c)).collect();
-            runs.push((true, rtl_chunk));
-        }
-    }
-    let mut out = String::with_capacity(chars.len() * 3);
-    for (_, run) in runs.into_iter().rev() {
-        for ch in run {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,7 +332,7 @@ mod tests {
     fn shapes_lam_alef_ligature_and_connected_forms() {
         let shaped = shape_arabic("مرحبا لا");
         assert!(shaped.contains('\u{FEFB}'), "expected isolated Lam-Alef ligature in {shaped:?}");
-        assert!(shaped.contains('\u{FEE3}'), "expected initial Meem in {shaped:?}");
+        assert!(shaped.starts_with('\u{FEE3}'), "expected initial Meem in {shaped:?}");
     }
 
     #[test]
