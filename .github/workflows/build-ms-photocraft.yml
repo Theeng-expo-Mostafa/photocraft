@@ -1,6 +1,8 @@
 name: Build MS-PhotoCraft (Windows)
 
 on:
+  push:
+    branches: [feat/ms-studio-panel-audit-cli]
   workflow_dispatch:
     inputs:
       create_release:
