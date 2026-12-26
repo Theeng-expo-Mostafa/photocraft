@@ -71,6 +71,16 @@ jobs:
           cargo build --release --locked -p photocraft -p photocraft-cli --target x86_64-pc-windows-msvc @features
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
+      - name: Smoke test both Windows binaries
+        shell: pwsh
+        run: |
+          $release = "target/x86_64-pc-windows-msvc/release"
+          foreach ($name in @("photocraft.exe", "photocraft-cli.exe")) {
+            $path = (Resolve-Path -LiteralPath (Join-Path $release $name)).Path
+            $process = Start-Process -FilePath $path -ArgumentList "--version" -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$name exited with code $($process.ExitCode)" }
+          }
+
       - name: Stage both binaries and license notices
         shell: pwsh
         run: |
@@ -96,9 +106,11 @@ jobs:
           Date: $env:PHOTOCRAFT_BUILD_DATE
 
           Quick Install:
-          1. Copy MS-PhotoCraft.exe and photocraft-cli.exe into E:\Programs\PhotoCraft-Mobde3\
-          2. Run launch-photocraft-mcp.bat (auto-detects MS-PhotoCraft.exe and starts port 8080 + --control 7878).
-          3. Keep portable.txt and CRAFT_FONT_STORE intact for full isolation and Arabic UI fonts.
+          1. Extract both executables to the same installation directory.
+          2. Start MS-PhotoCraft.exe. For desktop automation, pass --control 7878.
+          3. Start the Studio backend on port 8080 to use the MS Studio Panel.
+          4. For IBM Plex Sans Arabic UI fonts, put the Regular and Bold TTF files
+             in an adjacent fonts directory or point CRAFT_FONT_STORE to their location.
           "@
           Set-Content -Path (Join-Path $stage "INSTALL_MS_STUDIO.txt") -Value $readme -Encoding UTF8
 
