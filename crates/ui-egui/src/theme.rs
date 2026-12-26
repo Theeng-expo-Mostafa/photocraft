@@ -992,12 +992,13 @@ fn ui_fonts(ctx: &egui::Context, ui_language: &str) -> UiFonts<'static> {
     add("Inter-SemiBold", bundled(photocraft_text::fonts::INTER_SEMIBOLD.as_slice()), std::slice::from_ref(&semibold));
     add("JetBrainsMono", bundled(photocraft_text::fonts::JETBRAINS_MONO_REGULAR.as_slice()), std::slice::from_ref(&monospace));
     add("Inter", bundled(photocraft_text::fonts::INTER_REGULAR.as_slice()), &[proportional.clone(), medium.clone(), semibold.clone()]);
-    if let Some((arabic_name, arabic_bytes)) = crate::panels::ms_studio_panel::arabic::ui_arabic_font_bytes() {
-        faces.push((
-            arabic_name.to_owned(),
-            FontData::from_owned(arabic_bytes),
-            vec![proportional.clone(), medium.clone(), semibold.clone(), monospace.clone()],
-        ));
+    let arabic_bold = FontRef::named("arabic-bold");
+    let arabic_regular = FontRef::named("arabic-regular");
+    for (arabic_name, arabic_bytes) in crate::panels::ms_studio_panel::arabic::ui_arabic_font_data() {
+        let family = if arabic_name == "MSStudioArabicBold" { arabic_bold.clone() } else { arabic_regular.clone() };
+        let families =
+            if family == arabic_regular { vec![family, proportional.clone(), medium.clone(), semibold.clone(), monospace.clone()] } else { vec![family] };
+        faces.push((arabic_name.to_owned(), FontData::from_owned(arabic_bytes), families));
     }
     // The monochrome emoji face egui's `default_fonts` would add; the last resort after the system fonts.
     let mut emoji = Emoji::default();
@@ -1005,6 +1006,8 @@ fn ui_fonts(ctx: &egui::Context, ui_language: &str) -> UiFonts<'static> {
     let mut fonts = UiFonts::new(&I18nScripts)
         .family(Family::named("medium").weight(500))
         .family(Family::named(SEMIBOLD).weight(600))
+        .family(Family::named("arabic-regular").script("Arab"))
+        .family(Family::named("arabic-bold").script("Arab").weight(700))
         .craft_faces(&crate::cjk_fonts::craft_faces())
         .ui_language(ui_language)
         .emoji(emoji);
@@ -1045,7 +1048,12 @@ fn install_font_stack(ctx: &egui::Context, fonts: &UiFonts<'_>) {
     for (name, data) in stack.flat_definitions().font_data {
         let mut data = (*data).clone();
         size_ui_font(ctx, &name, &mut data);
-        stack.replace(&name, data);
+        // Keep the Studio face ahead of the script fallback in its dedicated family.
+        match name.as_str() {
+            "MSStudioArabicRegular" => stack.insert(&craft::ui::fonts::FontRef::named("arabic-regular"), 0, &name, data),
+            "MSStudioArabicBold" => stack.insert(&craft::ui::fonts::FontRef::named("arabic-bold"), 0, &name, data),
+            _ => stack.replace(&name, data),
+        }
     }
     stack.install(ctx);
     // egui keeps the first plugin of a type, so a re-install (language change) resets the
@@ -1166,6 +1174,14 @@ pub fn medium(size: f32) -> FontId {
 }
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
+}
+/// Arabic display face used for MS Studio panel titles, tab labels and action buttons.
+pub(crate) fn arabic_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("arabic-bold".into()))
+}
+/// Arabic body face used for MS Studio panel descriptions and messages.
+pub(crate) fn arabic_regular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("arabic-regular".into()))
 }
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)

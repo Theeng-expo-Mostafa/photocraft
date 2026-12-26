@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use crate::PhotocraftApp;
 use arabic::shape_arabic;
 use http_worker::HttpWorker;
-use models::{BrainData, ChatMessage, ChatPreset, ConnectionConfig, HealthStatus, StudioTab, WorkerEvent, WorkerRequest, default_chat_presets};
+use models::{
+    AssetItem, BrainData, ChatMessage, ChatPreset, ConnectionConfig, ExtensionAction, ExtensionActionKind, ExtensionStatus, HealthStatus, McpServerConfig,
+    StudioTab, WorkerEvent, WorkerRequest, default_chat_presets,
+};
 
 /// The panel's stable id in the dock and `window.panel.*` commands.
 pub(crate) const PANEL: &str = "msStudio";
@@ -48,6 +51,10 @@ pub(crate) struct MsStudioState {
     pub(crate) status_banner: Option<(bool, String)>,
     pub(crate) busy: bool,
     pub(crate) revision: u64,
+    asset_form: ui_tabs::AssetForm,
+    assets: Vec<AssetItem>,
+    settings_form: ui_tabs::SettingsForm,
+    mcp_servers: Vec<McpServerConfig>,
     worker: Option<HttpWorker>,
     initial_sync_sent: bool,
 }
@@ -79,6 +86,10 @@ impl Default for MsStudioState {
             status_banner: None,
             busy: false,
             revision: 0,
+            asset_form: ui_tabs::AssetForm::default(),
+            assets: Vec::new(),
+            settings_form: ui_tabs::SettingsForm::default(),
+            mcp_servers: Vec::new(),
             worker: None,
             initial_sync_sent: false,
         }
@@ -97,11 +108,20 @@ impl MsStudioState {
     }
 
     pub(crate) fn dispatch_worker(&mut self, request: WorkerRequest) {
+        if self.busy {
+            return;
+        }
         if let Some(worker) = &self.worker {
-            self.busy = true;
-            worker.send(request);
+            self.busy = worker.send(request);
+            if !self.busy {
+                self.status_banner = Some((false, "تعذّر تشغيل اتصال الاستوديو".to_owned()));
+            }
             self.bump();
         }
+    }
+
+    fn dispatch_extension(&mut self, action: ExtensionAction) {
+        self.dispatch_worker(WorkerRequest::Extension { studio_url: self.config.studio_url.clone(), action });
     }
 
     pub(crate) fn request_sync(&mut self) {
@@ -114,7 +134,7 @@ impl MsStudioState {
             return;
         }
         self.chat_input.clear();
-        self.messages.push(ChatMessage { role: "user".to_owned(), content: prompt, tool_trace: Vec::new() });
+        self.messages.push(ChatMessage { role: "user".to_owned(), content: prompt, tool_trace: Vec::new(), router: String::new(), assets: Vec::new() });
         let api_messages: Vec<Value> = self.messages.iter().map(|m| json!({ "role": m.role, "content": m.content })).collect();
         let mut payload = json!({
             "engine": self.config.engine.as_api_str(),
@@ -123,6 +143,7 @@ impl MsStudioState {
             "baseUrl": self.config.base_url,
             "apiKey": self.config.api_key,
             "opencodeUrl": self.config.opencode_url,
+            "providerProfile": self.settings_form.profile(),
             "projectSlug": self.project_slug,
             "designMd": self.design_md,
             "messages": api_messages,
@@ -185,17 +206,17 @@ impl MsStudioState {
                 if let Some(err) = error {
                     self.status_banner = Some((false, err));
                 } else if studio_online {
-                    self.status_banner = Some((true, format!("Connected ({} tools)", self.health.tool_count)));
+                    self.status_banner = None;
                 }
             }
-            WorkerEvent::ChatReply { ok, reply, tool_trace, preflight_note } => {
+            WorkerEvent::ChatReply { ok, reply, tool_trace, router, assets, preflight_note } => {
                 let mut content = reply;
                 if let Some(note) = preflight_note
                     && !note.is_empty()
                 {
                     content = format!("{content}\n\n[preflight] {note}");
                 }
-                self.messages.push(ChatMessage { role: "assistant".to_owned(), content, tool_trace });
+                self.messages.push(ChatMessage { role: "assistant".to_owned(), content, tool_trace, router, assets });
                 if !ok {
                     self.status_banner = Some((false, "Chat request returned an error".to_owned()));
                 }
@@ -216,6 +237,7 @@ impl MsStudioState {
                     self.status_banner = Some((false, err));
                 }
             }
+            WorkerEvent::ExtensionResult { action, status, data, message } => self.apply_extension_result(action, status, data, message),
             WorkerEvent::DesignSaved { ok, message } | WorkerEvent::TasteSaved { ok, message } => {
                 self.status_banner = Some((ok, message));
                 if ok {
@@ -225,6 +247,47 @@ impl MsStudioState {
         }
         self.bump();
     }
+
+    fn apply_extension_result(&mut self, action: ExtensionActionKind, status: ExtensionStatus, data: Option<Value>, message: String) {
+        if status != ExtensionStatus::Ok {
+            if action == ExtensionActionKind::ListMcpServers
+                && let Some(servers) = data.and_then(|data| read_list(data, &["servers", "mcpServers"]))
+            {
+                self.mcp_servers = servers;
+            }
+            self.status_banner = Some((false, message));
+            return;
+        }
+        let changed = match action {
+            ExtensionActionKind::SearchAssets => data
+                .and_then(|data| read_list(data, &["assets", "results"]))
+                .map(|assets| {
+                    self.assets = assets;
+                })
+                .is_some(),
+            ExtensionActionKind::ListMcpServers => data
+                .and_then(|data| read_list(data, &["servers", "mcpServers"]))
+                .map(|servers| {
+                    self.mcp_servers = servers;
+                })
+                .is_some(),
+            ExtensionActionKind::AddMcpServer | ExtensionActionKind::DeleteMcpServer | ExtensionActionKind::ToggleMcpServer => {
+                self.dispatch_extension(ExtensionAction::ListMcpServers);
+                true
+            }
+            ExtensionActionKind::SaveSecrets => {
+                self.settings_form.clear_secrets();
+                true
+            }
+            _ => true,
+        };
+        self.status_banner = Some(if changed { (true, message) } else { (false, "استجابة الخادم غير صالحة".to_owned()) });
+    }
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(data: Value, keys: &[&str]) -> Option<Vec<T>> {
+    let list = if data.is_array() { &data } else { keys.iter().find_map(|key| data.get(*key))? };
+    serde_json::from_value(list.clone()).ok()
 }
 
 /// Polls background worker updates each frame without blocking the canvas.
@@ -252,24 +315,49 @@ pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         state.request_sync();
     }
 
-    ui.vertical(|ui| {
+    draw_panel(state, ui);
+}
+
+fn draw_panel(state: &mut MsStudioState, ui: &mut egui::Ui) {
+    use crate::theme::arabic_bold;
+    use egui::{Color32, RichText};
+
+    egui::Frame::new().fill(Color32::from_rgb(18, 22, 29)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        *ui.visuals_mut() = egui::Visuals::dark();
+        ui.set_min_size(ui.available_size());
         draw_header(state, ui);
         if !state.studio_online && !cfg!(target_arch = "wasm32") {
             draw_offline_notice(state, ui);
-        } else if let Some((ok, text)) = &state.status_banner {
-            let color = if *ok { egui::Color32::from_rgb(120, 220, 155) } else { egui::Color32::from_rgb(245, 130, 120) };
-            ui.colored_label(color, shape_arabic(text));
         }
-        ui.separator();
+        if let Some((ok, text)) = &state.status_banner {
+            let fill = if *ok { Color32::from_rgb(22, 59, 48) } else { Color32::from_rgb(64, 45, 38) };
+            egui::Frame::new().fill(fill).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.label(RichText::new(shape_arabic(text)).font(arabic_bold(12.0)).color(Color32::WHITE));
+            });
+        }
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            tab_button(ui, &mut state.tab, StudioTab::Chat, "المحادثة");
-            tab_button(ui, &mut state.tab, StudioTab::Recipes, "الوصفات");
-            tab_button(ui, &mut state.tab, StudioTab::Palettes, "الألوان");
-            tab_button(ui, &mut state.tab, StudioTab::Settings, "الإعدادات");
+            for (tab, label) in [
+                (StudioTab::Chat, "المحادثة"),
+                (StudioTab::Assets, "العناصر والأدوات"),
+                (StudioTab::Recipes, "الوصفات"),
+                (StudioTab::Palettes, "الألوان والخطوط"),
+                (StudioTab::Settings, "الإضافات والإعدادات"),
+            ] {
+                let text = RichText::new(shape_arabic(label)).font(arabic_bold(12.0));
+                if ui.selectable_label(state.tab == tab, text).clicked() && state.tab != tab {
+                    state.tab = tab;
+                    if tab == StudioTab::Settings && state.studio_online && state.mcp_servers.is_empty() {
+                        state.dispatch_extension(ExtensionAction::ListMcpServers);
+                    }
+                    state.bump();
+                }
+            }
         });
         ui.separator();
         match state.tab {
             StudioTab::Chat => ui_tabs::draw_chat_tab(state, ui),
+            StudioTab::Assets => ui_tabs::draw_assets_tab(state, ui),
             StudioTab::Recipes => ui_tabs::draw_recipes_tab(state, ui),
             StudioTab::Palettes => ui_tabs::draw_palettes_tab(state, ui),
             StudioTab::Settings => ui_tabs::draw_settings_tab(state, ui),
@@ -277,40 +365,43 @@ pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     });
 }
 
-fn draw_header(state: &mut MsStudioState, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.strong("MS Studio Panel");
-        if state.busy {
-            ui.spinner();
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let badge = if state.studio_online { shape_arabic("متصل") } else { shape_arabic("غير متصل") };
-            let color = if state.studio_online { egui::Color32::from_rgb(46, 204, 113) } else { egui::Color32::from_rgb(231, 76, 60) };
-            ui.colored_label(color, badge);
+fn draw_header(state: &MsStudioState, ui: &mut egui::Ui) {
+    use crate::theme::arabic_bold;
+    use egui::{Color32, RichText};
+
+    egui::Frame::new()
+        .fill(Color32::from_rgb(24, 28, 36))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(42, 47, 58)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("MS Studio Panel").font(arabic_bold(15.0)).color(Color32::WHITE));
+                if state.busy {
+                    ui.spinner();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let (label, color) =
+                    if state.studio_online { ("متصل", Color32::from_rgb(52, 211, 153)) } else { ("غير متصل", Color32::from_rgb(251, 146, 134)) };
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, color);
+                ui.label(RichText::new(shape_arabic(label)).font(arabic_bold(12.0)).color(color));
+                if state.studio_online {
+                    ui.label(RichText::new(shape_arabic(&format!("{} أداة", state.health.tool_count))).color(Color32::LIGHT_GRAY));
+                }
+            });
         });
-    });
 }
 
 fn draw_offline_notice(state: &mut MsStudioState, ui: &mut egui::Ui) {
-    egui::Frame::new().fill(egui::Color32::from_rgb(66, 36, 36)).corner_radius(egui::CornerRadius::same(5)).inner_margin(egui::Margin::same(6)).show(
-        ui,
-        |ui| {
-            ui.set_width(ui.available_width());
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 195, 185),
-                shape_arabic("خادم الاستوديو غير متاح حالياً — شغّل launch-photocraft-mcp.bat"),
-            );
-            if ui.small_button(shape_arabic("إعادة المحاولة")).clicked() {
-                state.request_sync();
-            }
-        },
-    );
-}
-
-fn tab_button(ui: &mut egui::Ui, active: &mut StudioTab, target: StudioTab, arabic_label: &str) {
-    if ui.selectable_label(*active == target, shape_arabic(arabic_label)).clicked() {
-        *active = target;
-    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(shape_arabic("خادم الاستوديو غير متاح حالياً"));
+        if ui.add_enabled(!state.busy, egui::Button::new(shape_arabic("إعادة المحاولة"))).clicked() {
+            state.request_sync();
+        }
+    });
 }
 
 /// Content version hash so the dock repaints live when panel state updates.
@@ -331,4 +422,30 @@ pub(crate) fn version(app: &PhotocraftApp, ctx: &egui::Context) -> u64 {
         ctx.cumulative_pass_nr().hash(&mut hasher);
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_each_tab_when_the_backend_needs_an_upgrade() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut state = MsStudioState::default();
+        state.apply_event(WorkerEvent::ExtensionResult {
+            action: ExtensionActionKind::SearchAssets,
+            status: ExtensionStatus::BackendUpgradeRequired,
+            data: None,
+            message: "الميزة جاهزة — حدّث الخادم الخلفي لتفعيلها".to_owned(),
+        });
+        for tab in [StudioTab::Chat, StudioTab::Assets, StudioTab::Recipes, StudioTab::Palettes, StudioTab::Settings] {
+            state.tab = tab;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 700.0))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| draw_panel(&mut state, ui));
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty(), "No shapes for {tab:?}");
+            assert_eq!(state.tab, tab);
+        }
+    }
 }

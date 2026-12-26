@@ -9,47 +9,40 @@ use std::sync::OnceLock;
 
 /// Preferred open-source Arabic UI font filenames in priority order.
 #[cfg(not(target_arch = "wasm32"))]
-const PREFERRED_ARABIC_FONTS: &[&str] = &[
-    "IBMPlexSansArabic-Regular.ttf",
-    "IBMPlexSansArabic-Medium.ttf",
-    "IBMPlexSansArabic-Bold.ttf",
-    "Tajawal-Regular.ttf",
-    "Cairo-Regular.ttf",
-    "NotoSansArabic-Regular.ttf",
-    "Amiri-Regular.ttf",
-];
+const REGULAR_ARABIC_FONTS: &[&str] =
+    &["IBMPlexSansArabic-Regular.ttf", "Tajawal-Regular.ttf", "Cairo-Regular.ttf", "NotoSansArabic-Regular.ttf", "Amiri-Regular.ttf"];
+#[cfg(not(target_arch = "wasm32"))]
+const BOLD_ARABIC_FONTS: &[&str] = &["IBMPlexSansArabic-Bold.ttf", "Tajawal-Bold.ttf", "Cairo-Bold.ttf", "NotoSansArabic-Bold.ttf", "Amiri-Bold.ttf"];
 
 /// Discovers and caches an open-source Arabic UI fallback font once per process.
 /// Searches `CRAFT_FONT_STORE`, sibling `fonts/` directories next to the executable,
 /// and standard system fallback paths. Returns `None` on WASM or when no font exists.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn ui_arabic_font_bytes() -> Option<(&'static str, Vec<u8>)> {
-    static FONT_CACHE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    let bytes = FONT_CACHE.get_or_init(discover_arabic_font_bytes).as_ref()?;
-    Some(("MSStudioArabic", bytes.clone()))
+pub(crate) fn ui_arabic_font_data() -> Vec<(&'static str, Vec<u8>)> {
+    static FONT_CACHE: OnceLock<Vec<(&'static str, Vec<u8>)>> = OnceLock::new();
+    FONT_CACHE.get_or_init(discover_arabic_font_data).clone()
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn ui_arabic_font_bytes() -> Option<(&'static str, Vec<u8>)> {
-    None
+pub(crate) fn ui_arabic_font_data() -> Vec<(&'static str, Vec<u8>)> {
+    Vec::new()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn discover_arabic_font_bytes() -> Option<Vec<u8>> {
-    for dir in candidate_font_dirs() {
-        if let Some(bytes) = load_preferred_font_from_dir(&dir) {
-            return Some(bytes);
-        }
+fn discover_arabic_font_data() -> Vec<(&'static str, Vec<u8>)> {
+    let dirs = candidate_font_dirs();
+    let regular = dirs.iter().find_map(|dir| load_named_font_from_dir(dir, REGULAR_ARABIC_FONTS));
+    let bold = dirs.iter().find_map(|dir| load_named_font_from_dir(dir, BOLD_ARABIC_FONTS));
+    let regular = regular.or_else(|| load_system_fallback());
+    let bold = bold.or_else(|| regular.clone());
+    let mut result = Vec::new();
+    if let Some(bytes) = regular {
+        result.push(("MSStudioArabicRegular", bytes));
     }
-    for path in system_fallback_paths() {
-        if let Ok(bytes) = std::fs::read(&path)
-            && is_valid_font_blob(&bytes)
-        {
-            log::info!("MS Studio Panel loaded Arabic UI fallback font from {}", path.display());
-            return Some(bytes);
-        }
+    if let Some(bytes) = bold {
+        result.push(("MSStudioArabicBold", bytes));
     }
-    None
+    result
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,11 +69,11 @@ fn candidate_font_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_preferred_font_from_dir(dir: &Path) -> Option<Vec<u8>> {
+fn load_named_font_from_dir(dir: &Path, preferred: &[&str]) -> Option<Vec<u8>> {
     if !dir.is_dir() {
         return None;
     }
-    for name in PREFERRED_ARABIC_FONTS {
+    for name in preferred {
         let candidate = dir.join(name);
         if let Ok(bytes) = std::fs::read(&candidate)
             && is_valid_font_blob(&bytes)
@@ -89,27 +82,16 @@ fn load_preferred_font_from_dir(dir: &Path) -> Option<Vec<u8>> {
             return Some(bytes);
         }
     }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        let is_font = lower.ends_with(".ttf") || lower.ends_with(".otf");
-        if is_font
-            && (lower.contains("arabic") || lower.contains("cairo") || lower.contains("tajawal") || lower.contains("amiri"))
-            && let Ok(bytes) = std::fs::read(&path)
-            && is_valid_font_blob(&bytes)
-        {
-            log::info!("MS Studio Panel loaded Arabic UI font from {}", path.display());
-            return Some(bytes);
-        }
-    }
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_system_fallback() -> Option<Vec<u8>> {
+    system_fallback_paths().into_iter().find_map(|path| {
+        std::fs::read(&path).ok().filter(|bytes| is_valid_font_blob(bytes)).inspect(|_| {
+            log::info!("MS Studio Panel loaded Arabic UI fallback font from {}", path.display());
+        })
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

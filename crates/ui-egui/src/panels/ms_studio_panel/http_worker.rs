@@ -54,10 +54,8 @@ impl HttpWorker {
         Self { tx, rx }
     }
 
-    pub(crate) fn send(&self, request: WorkerRequest) {
-        if let Err(err) = self.tx.send(request) {
-            log::warn!("MS Studio Panel worker channel closed: {err}");
-        }
+    pub(crate) fn send(&self, request: WorkerRequest) -> bool {
+        self.tx.send(request).is_ok()
     }
 
     pub(crate) fn drain(&self) -> Vec<WorkerEvent> {
@@ -82,13 +80,16 @@ mod native {
     use base64::Engine as _;
     use serde_json::{Value, json};
 
-    use super::super::models::{BrainData, ChatPreset, HealthStatus, WorkerEvent, WorkerRequest};
+    use super::super::models::{
+        AssetItem, BrainData, ChatPreset, ExtensionAction, ExtensionActionKind, ExtensionStatus, HealthStatus, WorkerEvent, WorkerRequest,
+    };
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     const READ_TIMEOUT_SHORT: Duration = Duration::from_secs(8);
     const READ_TIMEOUT_LONG: Duration = Duration::from_secs(60);
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
     const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+    const UPGRADE_NOTICE: &str = "الميزة جاهزة — حدّث الخادم الخلفي لتفعيلها";
 
     // Interrupt active socket I/O without joining a blocking thread on the UI.
     #[derive(Default)]
@@ -121,7 +122,121 @@ mod native {
             WorkerRequest::LoadDesignMd { studio_url, project_slug } => load_design_md(stop, &studio_url, &project_slug),
             WorkerRequest::SaveDesignMd { studio_url, project_slug, content } => save_design_md(stop, &studio_url, &project_slug, &content),
             WorkerRequest::SaveTaste { studio_url, payload } => save_taste(stop, &studio_url, &payload),
+            WorkerRequest::Extension { studio_url, action } => extension_action(stop, &studio_url, action),
         }
+    }
+
+    fn extension_result(action: ExtensionActionKind, status: ExtensionStatus, data: Option<Value>, message: &str) -> WorkerEvent {
+        WorkerEvent::ExtensionResult { action, status, data, message: message.to_owned() }
+    }
+
+    fn extension_action(stop: &Shutdown, base: &str, action: ExtensionAction) -> WorkerEvent {
+        let kind = action.kind();
+        let result = match action {
+            ExtensionAction::SearchAssets { query, category } => {
+                let path = format!("/api/assets/search?q={}&category={}", url_component(&query), url_component(&category));
+                http_json(stop, "GET", base, &path, None, READ_TIMEOUT_SHORT)
+            }
+            ExtensionAction::InsertAsset { asset, remove_background } => {
+                let body = json!({ "asset": asset, "assetId": asset.id, "removeBackground": remove_background });
+                http_json(stop, "POST", base, "/api/assets/insert", Some(&body), READ_TIMEOUT_LONG)
+            }
+            ExtensionAction::RemoveObject { payload } => http_json(stop, "POST", base, "/api/tools/remove-object", Some(&payload), READ_TIMEOUT_LONG),
+            ExtensionAction::RunSubjectCutout => {
+                let body = json!({ "tool": "run_recipe", "args": { "recipe_name": "subject_cutout_offline" } });
+                http_json(stop, "POST", base, "/api/mcp/call", Some(&body), READ_TIMEOUT_LONG)
+            }
+            ExtensionAction::ListMcpServers => match http_json(stop, "GET", base, "/api/mcp/servers", None, READ_TIMEOUT_SHORT) {
+                Err(err) if err.starts_with("Backend upgrade required") => {
+                    let servers = http_json(stop, "GET", base, "/api/health", None, READ_TIMEOUT_SHORT)
+                        .ok()
+                        .and_then(|mut health| health.get_mut("mcpServers").map(Value::take));
+                    return extension_result(kind, ExtensionStatus::BackendUpgradeRequired, servers, UPGRADE_NOTICE);
+                }
+                result => result,
+            },
+            ExtensionAction::AddMcpServer { server } => {
+                let endpoint = "/api/mcp/servers";
+                if server.transport == "http" {
+                    let body = json!({ "id": server.id, "label": server.label, "transport": "http", "url": server.url, "enabled": true });
+                    http_json(stop, "GET", base, endpoint, None, READ_TIMEOUT_SHORT)
+                        .and_then(|_| http_json(stop, "POST", base, endpoint, Some(&body), READ_TIMEOUT_LONG))
+                } else {
+                    let body = json!({ "id": server.id, "label": server.label, "transport": "stdio", "command": server.command, "args": server.args, "enabled": true });
+                    http_json(stop, "POST", base, endpoint, Some(&body), READ_TIMEOUT_LONG)
+                }
+            }
+            ExtensionAction::DeleteMcpServer { id } => {
+                http_json(stop, "DELETE", base, &format!("/api/mcp/servers/{}", url_component(&id)), None, READ_TIMEOUT_LONG)
+            }
+            ExtensionAction::ToggleMcpServer { id, enabled } => {
+                let endpoint = "/api/mcp/servers";
+                let body = json!({ "id": id, "enabled": enabled });
+                http_json(stop, "GET", base, endpoint, None, READ_TIMEOUT_SHORT)
+                    .and_then(|_| http_json(stop, "POST", base, endpoint, Some(&body), READ_TIMEOUT_LONG))
+            }
+            ExtensionAction::TestClaudeAgent { profile, base_url } => {
+                let body = json!({ "profile": profile, "baseUrl": base_url });
+                http_json(stop, "POST", base, "/api/claude-agent/test", Some(&body), READ_TIMEOUT_LONG)
+                    .and_then(checked_extension_response)
+                    .map(|_| Value::Null)
+            }
+            ExtensionAction::SaveSecrets { secrets } => {
+                let mut body = serde_json::Map::new();
+                if let Some(v) = secrets.anthropic_auth_token {
+                    body.insert("ANTHROPIC_AUTH_TOKEN".into(), v.into());
+                }
+                if let Some(v) = secrets.decision_model {
+                    body.insert("DECISION_MODEL".into(), v.into());
+                }
+                if let Some(v) = secrets.gemini_api_key {
+                    body.insert("GEMINI_API_KEY".into(), v.into());
+                }
+                if let Some(v) = secrets.pexels_api_key {
+                    body.insert("PEXELS_API_KEY".into(), v.into());
+                }
+                if let Some(v) = secrets.pixabay_api_key {
+                    body.insert("PIXABAY_API_KEY".into(), v.into());
+                }
+                // The credential endpoint accepts only local connections and does not expose a response body.
+                match parse_base_url(base) {
+                    Ok((host, _, _)) if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) => {
+                        http_json(stop, "POST", base, "/api/settings/secrets", Some(&Value::Object(body)), READ_TIMEOUT_LONG)
+                            .and_then(checked_extension_response)
+                            .map(|_| Value::Null)
+                    }
+                    _ => return extension_result(kind, ExtensionStatus::TransportError, None, "حفظ المفاتيح متاح عبر خادم محلي فقط"),
+                }
+            }
+        };
+        match result.and_then(checked_extension_response) {
+            Ok(data) => extension_result(kind, ExtensionStatus::Ok, Some(data), "تم تنفيذ الطلب"),
+            Err(err) if err.starts_with("Backend upgrade required") => extension_result(kind, ExtensionStatus::BackendUpgradeRequired, None, UPGRADE_NOTICE),
+            Err(err) if err.starts_with("Offline") || err.starts_with("DNS error") || err.starts_with("No address") || err == "Worker stopped" => {
+                extension_result(kind, ExtensionStatus::TransportError, None, "تعذّر الاتصال بالخادم")
+            }
+            Err(_) => extension_result(kind, ExtensionStatus::HttpError, None, "فشل الطلب. راجع حالة الخادم"),
+        }
+    }
+
+    fn checked_extension_response(data: Value) -> Result<Value, String> {
+        if data.get("ok").and_then(Value::as_bool) == Some(false) || data.get("isError").and_then(Value::as_bool) == Some(true) {
+            Err("Backend operation failed".to_owned())
+        } else {
+            Ok(data)
+        }
+    }
+
+    fn url_component(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
     }
 
     fn sync_all(stop: &Shutdown, studio_url: &str, control_port: u16) -> WorkerEvent {
@@ -146,9 +261,22 @@ mod native {
                 let reply = val.get("reply").and_then(Value::as_str).or_else(|| val.get("error").and_then(Value::as_str)).unwrap_or("").to_owned();
                 let tool_trace = extract_tool_trace(&val);
                 let preflight_note = val.get("preflightSummary").and_then(Value::as_str).map(str::to_owned);
-                WorkerEvent::ChatReply { ok, reply, tool_trace, preflight_note }
+                let route = val.get("router").or_else(|| val.get("routing"));
+                let router = route
+                    .and_then(|route| route.as_str().or_else(|| route.get("provider").and_then(Value::as_str)))
+                    .or_else(|| val.get("engine").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_owned();
+                let assets = val
+                    .get("assets")
+                    .or_else(|| route.and_then(|route| route.get("assets")))
+                    .and_then(|assets| serde_json::from_value::<Vec<AssetItem>>(assets.clone()).ok())
+                    .unwrap_or_default();
+                WorkerEvent::ChatReply { ok, reply, tool_trace, router, assets, preflight_note }
             }
-            Err(err) => WorkerEvent::ChatReply { ok: false, reply: err, tool_trace: Vec::new(), preflight_note: None },
+            Err(err) => {
+                WorkerEvent::ChatReply { ok: false, reply: err, tool_trace: Vec::new(), router: String::new(), assets: Vec::new(), preflight_note: None }
+            }
         }
     }
 
@@ -298,13 +426,17 @@ mod native {
             None => (without_scheme, String::new()),
         };
         let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p.parse::<u16>().map_err(|_| format!("Invalid port in {base_url}"))?),
+            Some((h, p)) => (h.to_owned(), p.parse::<u16>().map_err(|_| "Invalid backend port".to_owned())?),
             None => (host_port.to_owned(), 80),
         };
-        if host.is_empty() {
-            return Err(format!("Missing host in {base_url}"));
+        let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(&host);
+        if host.is_empty() || port == 0 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')) {
+            return Err("Invalid backend host or port".to_owned());
         }
-        Ok((host, port, prefix))
+        if prefix.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err("Invalid backend path".to_owned());
+        }
+        Ok((host.to_owned(), port, prefix))
     }
 
     fn http_json(stop: &Shutdown, method: &str, base_url: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
@@ -313,7 +445,8 @@ mod native {
         }
         let (host, port, prefix) = parse_base_url(base_url)?;
         let full_path = format!("{prefix}{path}");
-        let mut addrs = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("DNS error: {e}"))?;
+        let connect_host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { &host };
+        let mut addrs = (connect_host, port).to_socket_addrs().map_err(|e| format!("DNS error: {e}"))?;
         let addr = addrs.next().ok_or_else(|| "No address resolved".to_owned())?;
         let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("Offline ({host}:{port}): {e}"))?;
         let socket = std::sync::Arc::new(stream);
@@ -332,7 +465,8 @@ mod native {
             Some(v) => serde_json::to_vec(v).map_err(|e| format!("JSON encode error: {e}"))?,
             None => Vec::new(),
         };
-        let mut req = format!("{method} {full_path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n");
+        let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let mut req = format!("{method} {full_path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: application/json\r\n");
         if body.is_some() {
             req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
         }
@@ -346,12 +480,17 @@ mod native {
         if reader.limit() == 0 {
             return Err("Response too large".to_owned());
         }
-        let parsed: Value = serde_json::from_slice(&resp_body).map_err(|e| format!("Invalid JSON ({status}): {e}"))?;
+        decode_http_result(status, &resp_body)
+    }
+
+    fn decode_http_result(status: u16, body: &[u8]) -> Result<Value, String> {
         if !(200..300).contains(&status) {
-            let msg = parsed.get("error").and_then(Value::as_str).unwrap_or("Request failed");
-            return Err(format!("HTTP {status}: {msg}"));
+            return if status == 404 { Err("Backend upgrade required (HTTP 404)".to_owned()) } else { Err(format!("HTTP {status}: request failed")) };
         }
-        Ok(parsed)
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(body).map_err(|_| format!("Invalid JSON response (HTTP {status})"))
     }
 
     fn read_line(input: &mut impl BufRead) -> std::io::Result<String> {
@@ -451,6 +590,57 @@ mod native {
             let (status, body) = parse_http_response(raw.as_slice()).unwrap();
             assert_eq!(status, 200);
             assert_eq!(body, br#"{"ok":true}"#);
+        }
+
+        #[test]
+        fn empty_success_response_is_supported_by_http_json() {
+            let (status, body) = parse_http_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".as_slice()).unwrap();
+            assert_eq!(status, 204);
+            assert!(body.is_empty());
+            assert_eq!(decode_http_result(status, &body).unwrap(), Value::Null);
+        }
+
+        #[test]
+        fn legacy_server_listing_returns_data_with_upgrade_status() {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for (path, status, body) in [
+                    ("/api/mcp/servers", "404 Not Found", "<html>Missing</html>"),
+                    ("/api/health", "200 OK", r#"{"mcpServers":[{"id":"photocraft","enabled":true,"connected":true}]}"#),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(READ_TIMEOUT_SHORT)).unwrap();
+                    let mut req = BufReader::new(&stream);
+                    assert_eq!(read_line(&mut req).unwrap(), format!("GET {path} HTTP/1.1"));
+                    while !read_line(&mut req).unwrap().is_empty() {}
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let event = extension_action(&Shutdown::default(), &base, ExtensionAction::ListMcpServers);
+            server.join().unwrap();
+            let WorkerEvent::ExtensionResult { status, data: Some(data), .. } = event else {
+                panic!("expected the legacy list with its upgrade status");
+            };
+            assert_eq!(status, ExtensionStatus::BackendUpgradeRequired);
+            let servers: Vec<super::super::super::models::McpServerConfig> = serde_json::from_value(data).unwrap();
+            assert_eq!(servers[0].id, "photocraft");
+            assert!(servers[0].enabled);
+        }
+
+        #[test]
+        fn refuses_to_send_credentials_to_a_non_loopback_backend() {
+            let action = ExtensionAction::SaveSecrets { secrets: super::super::super::models::SecretSettings::default() };
+            let event = extension_action(&Shutdown::default(), "http://192.0.2.1", action);
+            assert!(matches!(event, WorkerEvent::ExtensionResult { status: ExtensionStatus::TransportError, data: None, .. }));
+        }
+
+        #[test]
+        fn html_not_found_is_classified_without_json_parsing() {
+            let (status, body) = parse_http_response(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".as_slice()).unwrap();
+            assert_eq!(status, 404);
+            assert_eq!(body, b"not found");
+            assert!(decode_http_result(status, &body).unwrap_err().contains("Backend upgrade required"));
         }
     }
 }

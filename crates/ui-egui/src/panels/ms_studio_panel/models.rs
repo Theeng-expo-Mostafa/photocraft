@@ -8,6 +8,7 @@ use serde_json::Value;
 pub(crate) enum StudioTab {
     #[default]
     Chat,
+    Assets,
     Recipes,
     Palettes,
     Settings,
@@ -20,6 +21,7 @@ pub(crate) enum ChatEngineKind {
     LocalMcp,
     VercelAi,
     OpenCode,
+    ClaudeAgent,
 }
 
 impl ChatEngineKind {
@@ -28,6 +30,7 @@ impl ChatEngineKind {
             Self::LocalMcp => "local-studio",
             Self::VercelAi => "vercel-ai",
             Self::OpenCode => "opencode",
+            Self::ClaudeAgent => "claude-agent",
         }
     }
 
@@ -35,6 +38,7 @@ impl ChatEngineKind {
         match value {
             "vercel-ai" => Self::VercelAi,
             "opencode" => Self::OpenCode,
+            "claude-agent" => Self::ClaudeAgent,
             _ => Self::LocalMcp,
         }
     }
@@ -180,6 +184,10 @@ pub(crate) struct ChatMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_trace: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<AssetItem>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -305,7 +313,6 @@ pub(crate) fn default_chat_presets() -> Vec<ChatPreset> {
 }
 
 /// Request sent from the UI thread to the background HTTP worker.
-#[derive(Clone, Debug)]
 pub(crate) enum WorkerRequest {
     SyncAll { studio_url: String, control_port: u16 },
     SendChat { studio_url: String, payload: Value },
@@ -314,6 +321,109 @@ pub(crate) enum WorkerRequest {
     LoadDesignMd { studio_url: String, project_slug: String },
     SaveDesignMd { studio_url: String, project_slug: String, content: String },
     SaveTaste { studio_url: String, payload: Value },
+    Extension { studio_url: String, action: ExtensionAction },
+}
+
+/// Typed requests for the newer Studio API surface.
+pub(crate) enum ExtensionAction {
+    SearchAssets { query: String, category: String },
+    InsertAsset { asset: AssetItem, remove_background: bool },
+    RemoveObject { payload: Value },
+    RunSubjectCutout,
+    ListMcpServers,
+    AddMcpServer { server: McpServerConfig },
+    DeleteMcpServer { id: String },
+    ToggleMcpServer { id: String, enabled: bool },
+    TestClaudeAgent { profile: String, base_url: String },
+    SaveSecrets { secrets: SecretSettings },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ExtensionActionKind {
+    SearchAssets,
+    InsertAsset,
+    RemoveObject,
+    RunSubjectCutout,
+    ListMcpServers,
+    AddMcpServer,
+    DeleteMcpServer,
+    ToggleMcpServer,
+    TestClaudeAgent,
+    SaveSecrets,
+}
+
+impl ExtensionAction {
+    pub(crate) const fn kind(&self) -> ExtensionActionKind {
+        match self {
+            Self::SearchAssets { .. } => ExtensionActionKind::SearchAssets,
+            Self::InsertAsset { .. } => ExtensionActionKind::InsertAsset,
+            Self::RemoveObject { .. } => ExtensionActionKind::RemoveObject,
+            Self::RunSubjectCutout => ExtensionActionKind::RunSubjectCutout,
+            Self::ListMcpServers => ExtensionActionKind::ListMcpServers,
+            Self::AddMcpServer { .. } => ExtensionActionKind::AddMcpServer,
+            Self::DeleteMcpServer { .. } => ExtensionActionKind::DeleteMcpServer,
+            Self::ToggleMcpServer { .. } => ExtensionActionKind::ToggleMcpServer,
+            Self::TestClaudeAgent { .. } => ExtensionActionKind::TestClaudeAgent,
+            Self::SaveSecrets { .. } => ExtensionActionKind::SaveSecrets,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionStatus {
+    Ok,
+    BackendUpgradeRequired,
+    HttpError,
+    TransportError,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct AssetItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, alias = "title")]
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default, alias = "assetUrl", alias = "url")]
+    pub image_url: String,
+    #[serde(default)]
+    pub thumbnail_url: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct McpServerConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SecretSettings {
+    pub anthropic_auth_token: Option<String>,
+    pub decision_model: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub pexels_api_key: Option<String>,
+    pub pixabay_api_key: Option<String>,
 }
 
 /// Response delivered back from the background HTTP worker to the UI thread.
@@ -331,6 +441,8 @@ pub(crate) enum WorkerEvent {
         ok: bool,
         reply: String,
         tool_trace: Vec<String>,
+        router: String,
+        assets: Vec<AssetItem>,
         preflight_note: Option<String>,
     },
     McpResult {
@@ -356,6 +468,12 @@ pub(crate) enum WorkerEvent {
     },
     TasteSaved {
         ok: bool,
+        message: String,
+    },
+    ExtensionResult {
+        action: ExtensionActionKind,
+        status: ExtensionStatus,
+        data: Option<Value>,
         message: String,
     },
 }
