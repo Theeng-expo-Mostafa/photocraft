@@ -9,8 +9,17 @@ use super::models::{WorkerEvent, WorkerRequest};
 
 /// Handle owned by `MsStudioState` to send requests and drain finished events each frame.
 pub(crate) struct HttpWorker {
+    #[cfg(not(target_arch = "wasm32"))]
+    shutdown: std::sync::Arc<native::Shutdown>,
     tx: Sender<WorkerRequest>,
     rx: Receiver<WorkerEvent>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HttpWorker {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl HttpWorker {
@@ -18,9 +27,14 @@ impl HttpWorker {
     pub(crate) fn spawn(ctx: egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<WorkerRequest>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let shutdown = std::sync::Arc::new(native::Shutdown::default());
+        let stop = shutdown.clone();
         let spawned = std::thread::Builder::new().name("ms-studio-http".to_owned()).spawn(move || {
             while let Ok(request) = req_rx.recv() {
-                let event = handle_request(request);
+                if stop.cancelled() {
+                    break;
+                }
+                let event = handle_request(&stop, request);
                 if evt_tx.send(event).is_err() {
                     break;
                 }
@@ -30,7 +44,7 @@ impl HttpWorker {
         if let Err(err) = spawned {
             log::warn!("failed to spawn MS Studio Panel HTTP worker: {err}");
         }
-        Self { tx: req_tx, rx: evt_rx }
+        Self { shutdown, tx: req_tx, rx: evt_rx }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -60,7 +74,7 @@ impl HttpWorker {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::path::Path;
     use std::time::Duration;
@@ -76,35 +90,57 @@ mod native {
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
     const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
 
-    pub(super) fn handle_request(request: WorkerRequest) -> WorkerEvent {
-        match request {
-            WorkerRequest::SyncAll { studio_url, control_port } => sync_all(&studio_url, control_port),
-            WorkerRequest::SendChat { studio_url, payload } => send_chat(&studio_url, &payload),
-            WorkerRequest::CallMcp { studio_url, label, tool, args } => call_mcp(&studio_url, &label, &tool, &args),
-            WorkerRequest::AnalyzeReference { studio_url, file_path } => analyze_reference(&studio_url, &file_path),
-            WorkerRequest::LoadDesignMd { studio_url, project_slug } => load_design_md(&studio_url, &project_slug),
-            WorkerRequest::SaveDesignMd { studio_url, project_slug, content } => save_design_md(&studio_url, &project_slug, &content),
-            WorkerRequest::SaveTaste { studio_url, payload } => save_taste(&studio_url, &payload),
+    // Interrupt active socket I/O without joining a blocking thread on the UI.
+    #[derive(Default)]
+    pub(super) struct Shutdown {
+        cancelled: std::sync::atomic::AtomicBool,
+        active: std::sync::Mutex<std::sync::Weak<TcpStream>>,
+    }
+
+    impl Shutdown {
+        pub(super) fn cancelled(&self) -> bool {
+            self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        pub(super) fn cancel(&self) {
+            self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(active) = self.active.lock()
+                && let Some(stream) = active.upgrade()
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
-    fn sync_all(studio_url: &str, control_port: u16) -> WorkerEvent {
+    pub(super) fn handle_request(stop: &Shutdown, request: WorkerRequest) -> WorkerEvent {
+        match request {
+            WorkerRequest::SyncAll { studio_url, control_port } => sync_all(stop, &studio_url, control_port),
+            WorkerRequest::SendChat { studio_url, payload } => send_chat(stop, &studio_url, &payload),
+            WorkerRequest::CallMcp { studio_url, label, tool, args } => call_mcp(stop, &studio_url, &label, &tool, &args),
+            WorkerRequest::AnalyzeReference { studio_url, file_path } => analyze_reference(stop, &studio_url, &file_path),
+            WorkerRequest::LoadDesignMd { studio_url, project_slug } => load_design_md(stop, &studio_url, &project_slug),
+            WorkerRequest::SaveDesignMd { studio_url, project_slug, content } => save_design_md(stop, &studio_url, &project_slug, &content),
+            WorkerRequest::SaveTaste { studio_url, payload } => save_taste(stop, &studio_url, &payload),
+        }
+    }
+
+    fn sync_all(stop: &Shutdown, studio_url: &str, control_port: u16) -> WorkerEvent {
         let control_online = probe_tcp("127.0.0.1", control_port);
-        let health_res = http_json("GET", studio_url, "/api/health", None, READ_TIMEOUT_SHORT);
+        let health_res = http_json(stop, "GET", studio_url, "/api/health", None, READ_TIMEOUT_SHORT);
         let Ok(health_val) = health_res else {
             return WorkerEvent::SyncComplete { studio_online: false, control_online, health: None, brain: None, presets: None, error: health_res.err() };
         };
         let health = serde_json::from_value::<HealthStatus>(health_val).ok();
-        let brain = http_json("GET", studio_url, "/api/brain", None, READ_TIMEOUT_SHORT).ok().and_then(|v| serde_json::from_value::<BrainData>(v).ok());
-        let presets = http_json("GET", studio_url, "/api/chat/presets", None, READ_TIMEOUT_SHORT)
+        let brain = http_json(stop, "GET", studio_url, "/api/brain", None, READ_TIMEOUT_SHORT).ok().and_then(|v| serde_json::from_value::<BrainData>(v).ok());
+        let presets = http_json(stop, "GET", studio_url, "/api/chat/presets", None, READ_TIMEOUT_SHORT)
             .ok()
             .and_then(|v| v.get("presets").cloned())
             .and_then(|v| serde_json::from_value::<Vec<ChatPreset>>(v).ok());
         WorkerEvent::SyncComplete { studio_online: true, control_online, health, brain, presets, error: None }
     }
 
-    fn send_chat(studio_url: &str, payload: &Value) -> WorkerEvent {
-        match http_json("POST", studio_url, "/api/chat", Some(payload), READ_TIMEOUT_LONG) {
+    fn send_chat(stop: &Shutdown, studio_url: &str, payload: &Value) -> WorkerEvent {
+        match http_json(stop, "POST", studio_url, "/api/chat", Some(payload), READ_TIMEOUT_LONG) {
             Ok(val) => {
                 let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let reply = val.get("reply").and_then(Value::as_str).or_else(|| val.get("error").and_then(Value::as_str)).unwrap_or("").to_owned();
@@ -129,9 +165,9 @@ mod native {
             .collect()
     }
 
-    fn call_mcp(studio_url: &str, label: &str, tool: &str, args: &Value) -> WorkerEvent {
+    fn call_mcp(stop: &Shutdown, studio_url: &str, label: &str, tool: &str, args: &Value) -> WorkerEvent {
         let body = json!({ "tool": tool, "args": args });
-        match http_json("POST", studio_url, "/api/mcp/call", Some(&body), READ_TIMEOUT_LONG) {
+        match http_json(stop, "POST", studio_url, "/api/mcp/call", Some(&body), READ_TIMEOUT_LONG) {
             Ok(val) => {
                 let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let summary = if ok { format!("Done: {label}") } else { val.get("error").and_then(Value::as_str).unwrap_or("MCP call failed").to_owned() };
@@ -141,7 +177,7 @@ mod native {
         }
     }
 
-    fn analyze_reference(studio_url: &str, file_path: &str) -> WorkerEvent {
+    fn analyze_reference(stop: &Shutdown, studio_url: &str, file_path: &str) -> WorkerEvent {
         let path = Path::new(file_path.trim());
         let meta = match std::fs::metadata(path) {
             Ok(m) if m.is_file() => m,
@@ -173,7 +209,7 @@ mod native {
             "nColors": 5,
             "runOcr": true
         });
-        match http_json("POST", studio_url, "/api/reference/analyze", Some(&payload), READ_TIMEOUT_LONG) {
+        match http_json(stop, "POST", studio_url, "/api/reference/analyze", Some(&payload), READ_TIMEOUT_LONG) {
             Ok(val) => {
                 let data = val.get("data").cloned();
                 let swatches = extract_swatches(data.as_ref());
@@ -199,10 +235,10 @@ mod native {
         out
     }
 
-    fn load_design_md(studio_url: &str, project_slug: &str) -> WorkerEvent {
+    fn load_design_md(stop: &Shutdown, studio_url: &str, project_slug: &str) -> WorkerEvent {
         let slug = sanitize_slug(project_slug);
         let path = format!("/api/projects/{slug}/design");
-        match http_json("GET", studio_url, &path, None, READ_TIMEOUT_SHORT) {
+        match http_json(stop, "GET", studio_url, &path, None, READ_TIMEOUT_SHORT) {
             Ok(val) => {
                 let content = val.get("content").and_then(Value::as_str).unwrap_or("").to_owned();
                 WorkerEvent::DesignLoaded { project_slug: slug, ok: true, content, error: None }
@@ -211,18 +247,18 @@ mod native {
         }
     }
 
-    fn save_design_md(studio_url: &str, project_slug: &str, content: &str) -> WorkerEvent {
+    fn save_design_md(stop: &Shutdown, studio_url: &str, project_slug: &str, content: &str) -> WorkerEvent {
         let slug = sanitize_slug(project_slug);
         let path = format!("/api/projects/{slug}/design");
         let payload = json!({ "content": content });
-        match http_json("PUT", studio_url, &path, Some(&payload), READ_TIMEOUT_SHORT) {
+        match http_json(stop, "PUT", studio_url, &path, Some(&payload), READ_TIMEOUT_SHORT) {
             Ok(_) => WorkerEvent::DesignSaved { ok: true, message: format!("Saved DESIGN.md ({slug})") },
             Err(err) => WorkerEvent::DesignSaved { ok: false, message: err },
         }
     }
 
-    fn save_taste(studio_url: &str, payload: &Value) -> WorkerEvent {
-        match http_json("POST", studio_url, "/api/taste/learn", Some(payload), READ_TIMEOUT_LONG) {
+    fn save_taste(stop: &Shutdown, studio_url: &str, payload: &Value) -> WorkerEvent {
+        match http_json(stop, "POST", studio_url, "/api/taste/learn", Some(payload), READ_TIMEOUT_LONG) {
             Ok(val) => {
                 let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let message = if ok {
@@ -271,14 +307,26 @@ mod native {
         Ok((host, port, prefix))
     }
 
-    fn http_json(method: &str, base_url: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
+    fn http_json(stop: &Shutdown, method: &str, base_url: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
+        if stop.cancelled() {
+            return Err("Worker stopped".to_owned());
+        }
         let (host, port, prefix) = parse_base_url(base_url)?;
         let full_path = format!("{prefix}{path}");
         let mut addrs = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("DNS error: {e}"))?;
         let addr = addrs.next().ok_or_else(|| "No address resolved".to_owned())?;
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("Offline ({host}:{port}): {e}"))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("Offline ({host}:{port}): {e}"))?;
+        let socket = std::sync::Arc::new(stream);
+        {
+            let mut active = stop.active.lock().map_err(|_| "Worker lock poisoned")?;
+            if stop.cancelled() {
+                return Err("Worker stopped".to_owned());
+            }
+            *active = std::sync::Arc::downgrade(&socket);
+        }
+        let mut stream = socket.as_ref();
+        stream.set_read_timeout(Some(timeout)).map_err(|e| format!("Cannot set read timeout: {e}"))?;
+        stream.set_write_timeout(Some(timeout)).map_err(|e| format!("Cannot set write timeout: {e}"))?;
 
         let payload = match body {
             Some(v) => serde_json::to_vec(v).map_err(|e| format!("JSON encode error: {e}"))?,
@@ -293,9 +341,11 @@ mod native {
         if !payload.is_empty() {
             stream.write_all(&payload).map_err(|e| format!("Body write error: {e}"))?;
         }
-        let mut raw = Vec::new();
-        stream.take(MAX_RESPONSE_BYTES as u64).read_to_end(&mut raw).map_err(|e| format!("Read error: {e}"))?;
-        let (status, resp_body) = parse_http_response(&raw)?;
+        let mut reader = BufReader::new(stream).take((MAX_RESPONSE_BYTES + 1) as u64);
+        let (status, resp_body) = parse_http_response(&mut reader).map_err(|e| format!("Read error: {e}"))?;
+        if reader.limit() == 0 {
+            return Err("Response too large".to_owned());
+        }
         let parsed: Value = serde_json::from_slice(&resp_body).map_err(|e| format!("Invalid JSON ({status}): {e}"))?;
         if !(200..300).contains(&status) {
             let msg = parsed.get("error").and_then(Value::as_str).unwrap_or("Request failed");
@@ -304,39 +354,70 @@ mod native {
         Ok(parsed)
     }
 
-    pub(super) fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-        let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("Malformed HTTP response".to_owned());
-        };
-        let head = String::from_utf8_lossy(&raw[..sep]);
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let status = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| "Missing HTTP status".to_owned())?;
-        let is_chunked = lines.any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:") && line.to_ascii_lowercase().contains("chunked"));
-        let body = &raw[sep + 4..];
-        if is_chunked { Ok((status, decode_chunked(body))) } else { Ok((status, body.to_vec())) }
+    fn read_line(input: &mut impl BufRead) -> std::io::Result<String> {
+        let mut line = Vec::new();
+        input.read_until(b'\n', &mut line)?;
+        let line = line.strip_suffix(b"\r\n").ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(String::from_utf8_lossy(line).into_owned())
     }
 
-    pub(super) fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        while let Some(line_end) = input.windows(2).position(|w| w == b"\r\n") {
-            let size_text = String::from_utf8_lossy(&input[..line_end]);
-            let size_hex = size_text.split(';').next().unwrap_or("").trim();
-            let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-                break;
-            };
-            if size == 0 {
-                break;
-            }
-            let start = line_end + 2;
-            if start + size > input.len() {
-                out.extend_from_slice(&input[start..]);
+    fn parse_http_response(mut input: impl BufRead) -> std::io::Result<(u16, Vec<u8>)> {
+        use std::io::ErrorKind::InvalidData;
+        let status = read_line(&mut input)?.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or(InvalidData)?;
+        let mut chunked = false;
+        let mut length = None;
+        loop {
+            let line = read_line(&mut input)?;
+            if line.is_empty() {
                 break;
             }
-            out.extend_from_slice(&input[start..start + size]);
-            input = input.get(start + size + 2..).unwrap_or(&[]);
+            let (name, value) = line.split_once(':').ok_or(InvalidData)?;
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if !value.trim().eq_ignore_ascii_case("chunked") {
+                    return Err(InvalidData.into());
+                }
+                chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().map_err(|_| InvalidData)?);
+            }
         }
-        out
+        // Read complete frames as bytes. A UTF-8 character can span two chunks.
+        let mut body = Vec::new();
+        if chunked {
+            loop {
+                let line = read_line(&mut input)?;
+                let hex = line.split(';').next().unwrap_or_default().trim();
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(InvalidData.into());
+                }
+                let size = usize::from_str_radix(hex, 16).map_err(|_| InvalidData)?;
+                if size == 0 {
+                    while !read_line(&mut input)?.is_empty() {}
+                    break;
+                }
+                let start = body.len();
+                if size > MAX_RESPONSE_BYTES - start {
+                    return Err(InvalidData.into());
+                }
+                body.resize(start + size, 0);
+                input.read_exact(&mut body[start..])?;
+                if !read_line(&mut input)?.is_empty() {
+                    return Err(InvalidData.into());
+                }
+            }
+        } else if let Some(size) = length {
+            if size > MAX_RESPONSE_BYTES {
+                return Err(InvalidData.into());
+            }
+            body.resize(size, 0);
+            input.read_exact(&mut body)?;
+        } else {
+            input.read_to_end(&mut body)?;
+            if body.len() > MAX_RESPONSE_BYTES {
+                return Err(InvalidData.into());
+            }
+        }
+        Ok((status, body))
     }
 
     #[cfg(test)]
@@ -350,9 +431,24 @@ mod native {
         }
 
         #[test]
+        fn reassembles_split_utf8_before_json_decoding() {
+            let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2;x=y\r\n\"\xd8\r\n2\r\n\xa7\"\r\n0\r\nX-Test: ok\r\n\r\n";
+            let (_, body) = parse_http_response(raw.as_slice()).unwrap();
+            assert_eq!(serde_json::from_slice::<String>(&body).unwrap(), "\u{627}");
+        }
+
+        #[test]
+        fn rejects_incomplete_or_overflowing_chunks() {
+            for data in ["2\r\n{}\r\n", "3\r\n{}", "2\r\n{}xx0\r\n\r\n", "ffffffffffffffff\r\n{}"] {
+                let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{data}");
+                assert!(parse_http_response(raw.as_bytes()).is_err());
+            }
+        }
+
+        #[test]
         fn parses_chunked_http_response() {
             let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"ok\":tru\r\n2\r\ne}\r\n0\r\n\r\n";
-            let (status, body) = parse_http_response(raw).unwrap();
+            let (status, body) = parse_http_response(raw.as_slice()).unwrap();
             assert_eq!(status, 200);
             assert_eq!(body, br#"{"ok":true}"#);
         }

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: "Publish a draft GitHub Release with MS-PhotoCraft.exe attached"
+        description: "Publish a draft GitHub Release with both Windows executables"
         type: boolean
         default: false
       release_tag:
@@ -25,11 +25,15 @@ concurrency:
 
 jobs:
   build-windows:
-    name: Build MS-PhotoCraft.exe (windows-latest)
+    name: Build desktop and CLI (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
 
     env:
+      # Limit concurrent compiler and linker memory on the 16 GB runner.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
       CARGO_TERM_COLOR: always
       PHOTOCRAFT_BUILD_CHANNEL: stable
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
@@ -38,9 +42,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable (1.95+)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           targets: x86_64-pc-windows-msvc
 
       - name: Restore Cargo cache
@@ -56,28 +61,26 @@ jobs:
           "PHOTOCRAFT_BUILD_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
           "PHOTOCRAFT_BUILD_DATE=$date" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build MS-PhotoCraft desktop binary (release)
+      - name: Build MS-PhotoCraft desktop and CLI binaries (release)
         shell: pwsh
         run: |
           $features = @()
           if ("${{ inputs.include_heif }}" -eq "true") {
             $features = @("--features", "heif")
           }
-          cargo build --release --locked -p photocraft --target x86_64-pc-windows-msvc @features
+          cargo build --release --locked -p photocraft -p photocraft-cli --target x86_64-pc-windows-msvc @features
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
-      - name: Stage MS-PhotoCraft.exe and license notices
+      - name: Stage both binaries and license notices
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "ms-photocraft-win-x64"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          $src = "target/x86_64-pc-windows-msvc/release/photocraft.exe"
-          if (-not (Test-Path -LiteralPath $src)) {
-            throw "Expected binary not found at $src"
-          }
-          Copy-Item -LiteralPath $src -Destination (Join-Path $stage "MS-PhotoCraft.exe")
+          $release = "target/x86_64-pc-windows-msvc/release"
+          Copy-Item -LiteralPath "$release/photocraft.exe" -Destination (Join-Path $stage "MS-PhotoCraft.exe") -ErrorAction Stop
+          Copy-Item -LiteralPath "$release/photocraft-cli.exe" -Destination $stage -ErrorAction Stop
 
           foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md")) {
             if (Test-Path -LiteralPath $doc) {
@@ -88,41 +91,45 @@ jobs:
           $readme = @"
           MS-PhotoCraft (Windows x64)
           ===========================
-          Built from branch: ${{ github.ref_name }}
+          Built from branch: $env:GITHUB_REF_NAME
           Commit: $env:PHOTOCRAFT_BUILD_SHA
           Date: $env:PHOTOCRAFT_BUILD_DATE
 
           Quick Install:
-          1. Copy MS-PhotoCraft.exe into E:\Programs\PhotoCraft-Mobde3\
+          1. Copy MS-PhotoCraft.exe and photocraft-cli.exe into E:\Programs\PhotoCraft-Mobde3\
           2. Run launch-photocraft-mcp.bat (auto-detects MS-PhotoCraft.exe and starts port 8080 + --control 7878).
           3. Keep portable.txt and CRAFT_FONT_STORE intact for full isolation and Arabic UI fonts.
           "@
           Set-Content -Path (Join-Path $stage "INSTALL_MS_STUDIO.txt") -Value $readme -Encoding UTF8
 
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip") -Force
-          Get-Item (Join-Path $stage "MS-PhotoCraft.exe"), (Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip") | Format-Table Name, Length
+          Get-Item (Join-Path $stage "*.exe"), (Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip") | Format-Table Name, Length
 
-      - name: Upload MS-PhotoCraft.exe artifact
+      - name: Upload both binaries and portable ZIP
         uses: actions/upload-artifact@v4
         with:
           name: MS-PhotoCraft-win-x64
           path: |
             ${{ runner.temp }}/ms-photocraft-win-x64/MS-PhotoCraft.exe
+            ${{ runner.temp }}/ms-photocraft-win-x64/photocraft-cli.exe
             ${{ runner.temp }}/MS-PhotoCraft-win-x64.zip
+          if-no-files-found: error
           retention-days: 30
 
       - name: Publish draft GitHub Release (optional)
         if: inputs.create_release == true
         env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "${{ inputs.release_tag }}"
+          $tag = $env:RELEASE_TAG
           if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "ms-studio-latest" }
           $zip = Join-Path $env:RUNNER_TEMP "MS-PhotoCraft-win-x64.zip"
           $exe = Join-Path $env:RUNNER_TEMP "ms-photocraft-win-x64/MS-PhotoCraft.exe"
-          gh release create $tag $zip $exe `
+          $cli = Join-Path $env:RUNNER_TEMP "ms-photocraft-win-x64/photocraft-cli.exe"
+          gh release create $tag $zip $exe $cli `
             --draft `
             --title "MS-PhotoCraft ($tag)" `
-            --notes "Windows x64 build with native MS Studio Panel from branch ${{ github.ref_name }} ($env:PHOTOCRAFT_BUILD_SHA)." `
+            --notes "Windows x64 build with native MS Studio Panel from branch $env:GITHUB_REF_NAME ($env:PHOTOCRAFT_BUILD_SHA)." `
             --target $env:PHOTOCRAFT_BUILD_SHA
