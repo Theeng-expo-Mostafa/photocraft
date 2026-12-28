@@ -9,18 +9,34 @@ use super::models::{AssetItem, ChatMessage, ExtensionAction};
 use super::ui_tabs::{asset_title, parse_hex_color};
 use crate::theme::{Tokens, arabic_bold, arabic_regular};
 
-/// Lay out the send row first, then reserve only bounded regions above it.
-/// The conversation gets the *remaining* height, even with a tool editor open.
+/// Size all regions before drawing. ScrollArea starts at the available rect's
+/// minimum point, so it must not be used to stack bounded regions bottom-up.
 pub(super) fn draw_chat_tab(state: &mut MsStudioState, ui: &mut Ui) -> egui::Response {
-    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        let send = send_row(state, ui);
-        let enter = composer(state, ui);
-        tool_bar(state, ui);
-        if state.show_ref_input || state.show_design_editor || state.show_taste_form {
-            tool_area(state, ui);
+    let tool_open = state.show_ref_input || state.show_design_editor || state.show_taste_form;
+    let spacing = ui.spacing().item_spacing.y;
+    let send_height = ui.spacing().interact_size.y.max(30.0);
+    let width = ui.available_width().max(0.0);
+    let gaps = (if tool_open { 4.0 } else { 3.0 }) * spacing;
+    let remaining = (ui.available_height() - send_height - gaps).max(0.0);
+    let composer_height = (remaining * 0.25).clamp(36.0, 96.0).min(remaining);
+    let remaining = remaining - composer_height;
+    let toolbar_height = (remaining * 0.30).clamp(36.0, 60.0).min(remaining);
+    let remaining = remaining - toolbar_height;
+    let editor_height = if tool_open { (remaining * 0.60).min(180.0) } else { 0.0 };
+    let history_height = remaining - editor_height;
+
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        bounded_region(ui, width, history_height, |ui| conversation(state, ui));
+        bounded_region(ui, width, toolbar_height, |ui| {
+            ScrollArea::vertical().id_salt("ms_studio_tool_bar").max_height(toolbar_height)
+                .min_scrolled_height(0.0).auto_shrink([false, false])
+                .show(ui, |ui| tool_bar(state, ui));
+        });
+        if tool_open {
+            bounded_region(ui, width, editor_height, |ui| tool_area(state, ui));
         }
-        ui.separator();
-        conversation(state, ui);
+        let enter = bounded_region(ui, width, composer_height, |ui| composer(state, ui));
+        let send = send_row(state, ui);
         if send.clicked() || enter {
             state.send_chat();
         }
@@ -28,28 +44,30 @@ pub(super) fn draw_chat_tab(state: &mut MsStudioState, ui: &mut Ui) -> egui::Res
     }).inner
 }
 
-fn send_row(state: &mut MsStudioState, ui: &mut Ui) -> egui::Response {
-    let tokens = Tokens::get(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        let send = ui.add_enabled(
-            state.can_send_chat(),
-            egui::Button::new(RichText::new(shape_arabic("إرسال")).color(tokens.primary_text))
-                .fill(tokens.primary_bg).min_size(Vec2::new(64.0, 30.0)),
-        ).on_hover_text("Enter to send; Shift+Enter for a new line");
-        if ui.add_enabled(!state.busy && !state.messages.is_empty(), egui::Button::new(shape_arabic("مسح المحادثة"))).clicked() {
-            state.messages.clear();
-            state.bump();
-        }
-        if state.busy {
-            ui.spinner();
-            ui.small(shape_arabic("جاري التنفيذ"));
-        }
-        send
+fn bounded_region<R>(ui: &mut Ui, width: f32, height: f32, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = Vec2::new(width, height);
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        // Keep the allocated slot even when the contents are shorter.
+        ui.set_min_size(size);
+        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        draw(ui)
     }).inner
 }
 
+fn send_row(state: &mut MsStudioState, ui: &mut Ui) -> egui::Response {
+    let tokens = Tokens::get(ui.ctx());
+    // Allocate the button at its measured height rather than inside a wrapped
+    // row whose initial interaction height can be shorter than the button.
+    let width = ui.available_width().max(0.0);
+    ui.add_enabled(
+        state.can_send_chat(),
+        egui::Button::new(RichText::new(shape_arabic("إرسال")).color(tokens.primary_text))
+            .fill(tokens.primary_bg).min_size(Vec2::new(width, 30.0)),
+    ).on_hover_text("Enter to send; Shift+Enter for a new line")
+}
+
 fn composer(state: &mut MsStudioState, ui: &mut Ui) -> bool {
-    let height = (ui.available_height() * 0.25).clamp(36.0, 96.0);
+    let height = ui.available_height().max(0.0);
     ScrollArea::vertical().id_salt("ms_studio_composer_text")
         .max_height(height).min_scrolled_height(0.0).auto_shrink([false, true])
         .show(ui, |ui| {
@@ -108,20 +126,24 @@ fn tool_bar(state: &mut MsStudioState, ui: &mut Ui) {
             state.show_design_editor = false;
             state.bump();
         }
+        if ui.add_enabled(!state.busy && !state.messages.is_empty(), egui::Button::new(shape_arabic("مسح المحادثة"))).clicked() {
+            state.messages.clear();
+            state.bump();
+        }
     });
     if !state.reference_path.is_empty() {
-        ui.small(reference_status(state));
+        ui.add(egui::Label::new(RichText::new(reference_status(state)).small()).wrap());
     }
 }
 
 fn reference_status(state: &MsStudioState) -> String {
     let name = std::path::Path::new(&state.reference_path).file_name().and_then(|name| name.to_str()).unwrap_or("Reference");
-    let status = if state.reference_analysis.is_some() { "Ready" } else { "Analyze first" };
-    format!("{name} · {status}")
+    let status = if state.reference_analysis.is_some() { "تم التحليل" } else { "بانتظار التحليل" };
+    format!("{name} · {}", shape_arabic(status))
 }
 
 fn tool_area(state: &mut MsStudioState, ui: &mut Ui) {
-    let height = (ui.available_height() * 0.45).clamp(36.0, 180.0);
+    let height = ui.available_height().max(0.0);
     ScrollArea::vertical().id_salt("ms_studio_tool_editor")
         .max_height(height).min_scrolled_height(0.0).auto_shrink([false, true])
         .show(ui, |ui| {
@@ -221,7 +243,7 @@ fn reference_details(ui: &mut Ui, analysis: &Value) {
         ui.label(format!("{width} × {height} px"));
     }
     if let Some(zone) = analysis["suggested_safe_zone"].as_str() {
-        ui.label(format!("Safe zone: {zone}"));
+        ui.add(egui::Label::new(format!("{}: {zone}", shape_arabic("منطقة الأمان المقترحة"))).wrap());
     }
     if let Some(palette) = analysis["palette_60_30_10"].as_object() {
         for (key, label) in [("primary_60", "Primary"), ("secondary_30", "Secondary"), ("accent_10", "Accent")] {
@@ -231,7 +253,7 @@ fn reference_details(ui: &mut Ui, analysis: &Value) {
         }
     }
     if let Some(profile) = analysis["suggested_brand_profile"].as_object() {
-        ui.collapsing("Suggested brand", |ui| {
+        ui.collapsing(shape_arabic("هوية العلامة المقترحة"), |ui| {
             for (key, value) in profile {
                 ui.add(egui::Label::new(format!("{key}: {value}")).wrap());
             }
@@ -240,7 +262,7 @@ fn reference_details(ui: &mut Ui, analysis: &Value) {
     if let Some(ocr) = analysis.get("ocr") {
         ocr_details(ui, ocr);
     }
-    ui.weak("Palette and OCR analysis — not a full visual understanding.");
+    ui.add(egui::Label::new(RichText::new(shape_arabic("تحليل الألوان والنصوص فقط، ليس تحليلًا بصريًا كاملًا.")).color(Tokens::get(ui.ctx()).text_dim)).wrap());
 }
 
 fn swatch_row(ui: &mut Ui, label: &str, hex: &str, share: Option<f64>) {
@@ -254,19 +276,19 @@ fn swatch_row(ui: &mut Ui, label: &str, hex: &str, share: Option<f64>) {
 
 fn ocr_details(ui: &mut Ui, ocr: &Value) {
     if ocr["skipped"].as_bool() == Some(true) {
-        ui.weak("OCR skipped");
+        ui.weak(shape_arabic("لم يُنفّذ استخراج النصوص"));
     } else if ocr["ok"].as_bool() != Some(true) {
-        ui.label(format!("OCR unavailable: {}", ocr["error"].as_str().unwrap_or("No text result")));
+        ui.add(egui::Label::new(format!("{}: {}", shape_arabic("تعذّر استخراج النصوص"), ocr["error"].as_str().unwrap_or("No text result"))).wrap());
     } else {
-        egui::CollapsingHeader::new("OCR text").show(ui, |ui| {
+        egui::CollapsingHeader::new(shape_arabic("النص المستخرج")).show(ui, |ui| {
             ui.add(egui::Label::new(shape_arabic(ocr["full_text"].as_str().unwrap_or(""))).wrap().selectable(true));
         });
     }
 }
 
 fn design_editor(state: &mut MsStudioState, ui: &mut Ui) {
-    ui.label(format!("Active project: {}", state.project_slug));
-    ui.add_enabled(!state.busy, egui::TextEdit::singleline(&mut state.design_project_input).hint_text("Project slug").desired_width(f32::INFINITY));
+    ui.add(egui::Label::new(format!("{}: {}", shape_arabic("المشروع الحالي"), state.project_slug)).wrap());
+    ui.add_enabled(!state.busy, egui::TextEdit::singleline(&mut state.design_project_input).hint_text(shape_arabic("معرّف المشروع")).desired_width(f32::INFINITY));
     ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!state.busy, egui::Button::new(shape_arabic("تحميل"))).clicked() {
             state.request_load_design();
@@ -282,12 +304,12 @@ fn design_editor(state: &mut MsStudioState, ui: &mut Ui) {
         state.bump();
     }
     if state.design_dirty {
-        ui.weak("Unsaved changes");
+        ui.weak(shape_arabic("تعديلات غير محفوظة"));
     }
 }
 
 fn taste_editor(state: &mut MsStudioState, ui: &mut Ui) {
-    ui.label(format!("Active project: {}", state.project_slug));
+    ui.add(egui::Label::new(format!("{}: {}", shape_arabic("المشروع الحالي"), state.project_slug)).wrap());
     ui.label(shape_arabic("اسم الوصفة"));
     ui.add(egui::TextEdit::singleline(&mut state.taste_recipe_name).desired_width(f32::INFINITY));
     ui.label(shape_arabic("الدرس / الذوق المحفوظ"));

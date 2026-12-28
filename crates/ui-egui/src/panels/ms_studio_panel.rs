@@ -399,21 +399,30 @@ pub(crate) fn accept_reference_drop(app: &mut PhotocraftApp, at: Option<egui::Po
 }
 
 fn draw_panel(state: &mut MsStudioState, ui: &mut egui::Ui) {
-    use crate::theme::arabic_bold;
+    use crate::theme::{Tokens, arabic_bold};
     use egui::{Color32, RichText};
 
-    egui::Frame::new().fill(Color32::from_rgb(18, 22, 29)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        *ui.visuals_mut() = egui::Visuals::dark();
+    let tokens = Tokens::get(ui.ctx());
+    // The conversation uses the app theme. Preserve the established palette of the legacy tabs.
+    let chat = state.tab == StudioTab::Chat;
+    let background = if chat { tokens.dock } else { Color32::from_rgb(18, 22, 29) };
+    egui::Frame::new().fill(background).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        if !chat {
+            *ui.visuals_mut() = egui::Visuals::dark();
+        }
         ui.set_min_size(ui.available_size());
         draw_header(state, ui);
         if !state.studio_online && !cfg!(target_arch = "wasm32") {
             draw_offline_notice(state, ui);
         }
         if let Some((ok, text)) = &state.status_banner {
-            let fill = if *ok { Color32::from_rgb(22, 59, 48) } else { Color32::from_rgb(64, 45, 38) };
-            egui::Frame::new().fill(fill).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            let fill = if chat { tokens.card } else if *ok { Color32::from_rgb(22, 59, 48) } else { Color32::from_rgb(64, 45, 38) };
+            let text_color = if chat { tokens.text } else { Color32::WHITE };
+            let border = if chat { if *ok { tokens.accent_border } else { tokens.danger } } else { fill };
+            let status = if *ok { "تم" } else { "تنبيه" };
+            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("ms_studio_status").max_height(44.0).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(shape_arabic(text)).font(arabic_bold(12.0)).color(Color32::WHITE)).wrap().selectable(true));
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", shape_arabic(status), shape_arabic(text))).font(arabic_bold(12.0)).color(text_color)).wrap().selectable(true));
                 });
             });
         }
@@ -449,18 +458,23 @@ fn draw_panel(state: &mut MsStudioState, ui: &mut egui::Ui) {
 }
 
 fn draw_header(state: &MsStudioState, ui: &mut egui::Ui) {
-    use crate::theme::arabic_bold;
+    use crate::theme::{Tokens, arabic_bold};
     use egui::{Color32, RichText};
 
+    let tokens = Tokens::get(ui.ctx());
+    let chat = state.tab == StudioTab::Chat;
+    let background = if chat { tokens.card } else { Color32::from_rgb(24, 28, 36) };
+    let border = if chat { tokens.card_border } else { Color32::from_rgb(42, 47, 58) };
+    let text_color = if chat { tokens.text } else { Color32::WHITE };
     egui::Frame::new()
-        .fill(Color32::from_rgb(24, 28, 36))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(42, 47, 58)))
+        .fill(background)
+        .stroke(egui::Stroke::new(1.0, border))
         .corner_radius(8)
         .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("MS Studio Panel").font(arabic_bold(15.0)).color(Color32::WHITE));
+                ui.label(RichText::new("MS Studio Panel").font(arabic_bold(15.0)).color(text_color));
                 if state.busy {
                     ui.spinner();
                 }
@@ -470,9 +484,9 @@ fn draw_header(state: &MsStudioState, ui: &mut egui::Ui) {
                     if state.studio_online { ("متصل", Color32::from_rgb(52, 211, 153)) } else { ("غير متصل", Color32::from_rgb(251, 146, 134)) };
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.0, color);
-                ui.label(RichText::new(shape_arabic(label)).font(arabic_bold(12.0)).color(color));
+                ui.label(RichText::new(shape_arabic(label)).font(arabic_bold(12.0)).color(if chat { text_color } else { color }));
                 if state.studio_online {
-                    ui.label(RichText::new(shape_arabic(&format!("{} أداة", state.health.tool_count))).color(Color32::LIGHT_GRAY));
+                    ui.label(RichText::new(shape_arabic(&format!("{} أداة", state.health.tool_count))).color(if chat { tokens.text_dim } else { Color32::LIGHT_GRAY }));
                 }
             });
         });
@@ -587,13 +601,31 @@ mod tests {
             ..Default::default()
         };
         for width in [240.0, 350.0] {
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 340.0));
-            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let mut send_rect = None;
-            let _ = ctx.run_ui(input, |ui| { send_rect = Some(chat_ui::draw_chat_tab(&mut state, ui).rect); });
-            let rect = send_rect.expect("Send row rendered");
-            assert!(screen.contains_rect(rect), "Send is outside the dock: {rect:?}");
+            for busy in [false, true] {
+                state.busy = busy;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 340.0));
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut send_rect = None;
+                let _ = ctx.run_ui(input, |ui| { send_rect = Some(chat_ui::draw_chat_tab(&mut state, ui).rect); });
+                let rect = send_rect.expect("Send row rendered");
+                assert!(screen.contains_rect(rect), "Send is outside the dock: {rect:?}");
+            }
         }
+    }
+
+    #[test]
+    fn reference_drop_target_and_send_are_visible_in_short_dock() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut state = MsStudioState { show_ref_input: true, ..Default::default() };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 340.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut send_rect = None;
+        let _ = ctx.run_ui(input, |ui| { send_rect = Some(chat_ui::draw_chat_tab(&mut state, ui).rect); });
+        let target = state.reference_drop_rect.expect("reference attachment target rendered");
+        let send = send_rect.expect("Send rendered");
+        assert!(target.width() > 0.0 && target.height() > 0.0 && screen.contains_rect(target), "reference target must be visible: {target:?}");
+        assert!(screen.contains_rect(send) && target.bottom() <= send.top(), "attachment must not overlap Send");
     }
 
     #[test]

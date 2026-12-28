@@ -54,6 +54,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ms-photocraft-win-x64
+          cache-on-failure: ${{ github.ref_name == '003-ms-studio-chat-ux' }}
 
       - name: Set build metadata
         shell: pwsh
