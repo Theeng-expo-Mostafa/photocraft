@@ -257,8 +257,8 @@ mod native {
     fn send_chat(stop: &Shutdown, studio_url: &str, payload: &Value) -> WorkerEvent {
         match http_json(stop, "POST", studio_url, "/api/chat", Some(payload), READ_TIMEOUT_LONG) {
             Ok(val) => {
-                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                let reply = val.get("reply").and_then(Value::as_str).or_else(|| val.get("error").and_then(Value::as_str)).unwrap_or("").to_owned();
+                let reply = val.get("reply").and_then(Value::as_str).or_else(|| val.get("error").and_then(Value::as_str)).unwrap_or("Invalid chat response").to_owned();
+                let ok = val["ok"].as_bool() == Some(true) && val["reply"].as_str().is_some_and(|text| !text.trim().is_empty());
                 let tool_trace = extract_tool_trace(&val);
                 let preflight_note = val.get("preflightSummary").and_then(Value::as_str).map(str::to_owned);
                 let route = val.get("router").or_else(|| val.get("routing"));
@@ -305,47 +305,40 @@ mod native {
         }
     }
 
+    fn failed_reference(summary: String) -> WorkerEvent {
+        WorkerEvent::ReferenceAnalyzed { ok: false, summary, raw_data: None, swatches: Vec::new() }
+    }
+
     fn analyze_reference(stop: &Shutdown, studio_url: &str, file_path: &str) -> WorkerEvent {
         let path = Path::new(file_path.trim());
-        let meta = match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => {
-                return WorkerEvent::ReferenceAnalyzed { ok: false, summary: "Reference path is not a file".to_owned(), raw_data: None, swatches: Vec::new() };
-            }
-            Err(err) => {
-                return WorkerEvent::ReferenceAnalyzed { ok: false, summary: format!("Cannot read file: {err}"), raw_data: None, swatches: Vec::new() };
-            }
-        };
-        if meta.len() > MAX_IMAGE_BYTES {
-            return WorkerEvent::ReferenceAnalyzed {
-                ok: false,
-                summary: "Reference image exceeds 12 MB limit".to_owned(),
-                raw_data: None,
-                swatches: Vec::new(),
-            };
+        let suffix = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&suffix.as_str()) || !path.is_file() {
+            return failed_reference("Choose a supported local image file".to_owned());
         }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                return WorkerEvent::ReferenceAnalyzed { ok: false, summary: format!("Read failed: {err}"), raw_data: None, swatches: Vec::new() };
-            }
+        let bytes = match photocraft_format::read_file_limited(path, MAX_IMAGE_BYTES) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => return failed_reference("Reference image is empty".to_owned()),
+            Err(error) => return failed_reference(format!("Could not read reference (12 MiB limit): {error}")),
         };
-        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("reference.png");
-        let payload = json!({
-            "filename": filename,
-            "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes),
-            "nColors": 5,
-            "runOcr": true
-        });
+        let filename = path.file_name().and_then(|name| name.to_str()).unwrap_or("reference.png");
+        let payload = json!({ "filename": filename, "dataBase64": base64::engine::general_purpose::STANDARD.encode(bytes), "nColors": 5, "runOcr": true });
         match http_json(stop, "POST", studio_url, "/api/reference/analyze", Some(&payload), READ_TIMEOUT_LONG) {
-            Ok(val) => {
-                let data = val.get("data").cloned();
-                let swatches = extract_swatches(data.as_ref());
-                let summary = if swatches.is_empty() { format!("Analyzed {filename}") } else { format!("Analyzed {filename}: {}", swatches.join(" ")) };
-                WorkerEvent::ReferenceAnalyzed { ok: val.get("ok").and_then(Value::as_bool).unwrap_or(true), summary, raw_data: data, swatches }
-            }
-            Err(err) => WorkerEvent::ReferenceAnalyzed { ok: false, summary: err, raw_data: None, swatches: Vec::new() },
+            Ok(response) => decode_reference_response(filename, response),
+            Err(error) => failed_reference(error),
         }
+    }
+
+    fn decode_reference_response(filename: &str, response: Value) -> WorkerEvent {
+        let Some(data) = response.get("data").filter(|data| data.is_object()) else {
+            return failed_reference("Reference analysis returned no structured data".to_owned());
+        };
+        if response["ok"].as_bool() != Some(true) || data["ok"].as_bool() != Some(true)
+            || !data["width"].as_u64().is_some_and(|width| width > 0)
+            || !data["height"].as_u64().is_some_and(|height| height > 0) {
+            return failed_reference("Reference analysis failed or returned invalid dimensions".to_owned());
+        }
+        let swatches = extract_swatches(Some(data));
+        WorkerEvent::ReferenceAnalyzed { ok: true, summary: format!("Analyzed {filename}"), raw_data: Some(data.clone()), swatches }
     }
 
     fn extract_swatches(data: Option<&Value>) -> Vec<String> {
@@ -368,8 +361,11 @@ mod native {
         let path = format!("/api/projects/{slug}/design");
         match http_json(stop, "GET", studio_url, &path, None, READ_TIMEOUT_SHORT) {
             Ok(val) => {
-                let content = val.get("content").and_then(Value::as_str).unwrap_or("").to_owned();
-                WorkerEvent::DesignLoaded { project_slug: slug, ok: true, content, error: None }
+                match val.get("content").and_then(Value::as_str) {
+                    Some(content) if val["ok"].as_bool() == Some(true) && val["slug"].as_str() == Some(slug.as_str()) =>
+                        WorkerEvent::DesignLoaded { project_slug: slug, ok: true, content: content.to_owned(), error: None },
+                    _ => WorkerEvent::DesignLoaded { project_slug: slug, ok: false, content: String::new(), error: Some("Invalid DESIGN.md response".to_owned()) },
+                }
             }
             Err(err) => WorkerEvent::DesignLoaded { project_slug: slug, ok: false, content: String::new(), error: Some(err) },
         }
@@ -380,23 +376,22 @@ mod native {
         let path = format!("/api/projects/{slug}/design");
         let payload = json!({ "content": content });
         match http_json(stop, "PUT", studio_url, &path, Some(&payload), READ_TIMEOUT_SHORT) {
-            Ok(_) => WorkerEvent::DesignSaved { ok: true, message: format!("Saved DESIGN.md ({slug})") },
+            Ok(value) if value["ok"].as_bool() == Some(true) && value["slug"].as_str() == Some(slug.as_str()) =>
+                WorkerEvent::DesignSaved { ok: true, message: format!("Saved DESIGN.md ({slug})") },
+            Ok(_) => WorkerEvent::DesignSaved { ok: false, message: "DESIGN.md save not confirmed".to_owned() },
             Err(err) => WorkerEvent::DesignSaved { ok: false, message: err },
         }
     }
 
     fn save_taste(stop: &Shutdown, studio_url: &str, payload: &Value) -> WorkerEvent {
         match http_json(stop, "POST", studio_url, "/api/taste/learn", Some(payload), READ_TIMEOUT_LONG) {
-            Ok(val) => {
-                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                let message = if ok {
-                    "Saved taste, recipe, and semantic memory".to_owned()
-                } else {
-                    val.get("error").and_then(Value::as_str).unwrap_or("Taste save failed").to_owned()
-                };
+            Ok(response) => {
+                let ok = response["ok"].as_bool() == Some(true) && response["tasteSaved"].as_bool() == Some(true);
+                let message = response["message"].as_str().or_else(|| response["error"].as_str())
+                    .unwrap_or("Taste save not confirmed; update the companion Studio backend").to_owned();
                 WorkerEvent::TasteSaved { ok, message }
             }
-            Err(err) => WorkerEvent::TasteSaved { ok: false, message: err },
+            Err(error) => WorkerEvent::TasteSaved { ok: false, message: error },
         }
     }
 
@@ -562,6 +557,21 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn reference_only_accepts_verified_analysis() {
+            for response in [
+                json!({"ok": false, "data": {"ok": true, "width": 20, "height": 10}}),
+                json!({"ok": true, "data": {"ok": false, "width": 20, "height": 10}}),
+                json!({"ok": true, "data": {"ok": true, "width": 0, "height": 10}}),
+                json!({"ok": true, "data": {"ok": true}}),
+            ] {
+                let event = decode_reference_response("reference.png", response);
+                assert!(matches!(event, WorkerEvent::ReferenceAnalyzed {ok: false, raw_data: None, ..}));
+            }
+            let event = decode_reference_response("reference.png", json!({"ok": true, "data": {"ok": true, "width": 20, "height": 10, "dominant_colors": [{"hex": "#112233"}]}}));
+            assert!(matches!(event, WorkerEvent::ReferenceAnalyzed {ok: true, raw_data: Some(_), swatches, ..} if swatches == ["#112233"]));
+        }
 
         #[test]
         fn parses_local_base_url() {

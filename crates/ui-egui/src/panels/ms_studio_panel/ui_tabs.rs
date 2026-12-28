@@ -50,181 +50,6 @@ impl SettingsForm {
     }
 }
 
-/// Renders Tab 1: Chat & Agent + Reference forensics + DESIGN.md + Save Taste & Recipe.
-pub(super) fn draw_chat_tab(state: &mut MsStudioState, ui: &mut Ui) {
-    let mut insert_asset = None;
-    ScrollArea::vertical()
-        .id_salt("ms_studio_chat_scroll")
-        .max_height((ui.available_height() - 116.0).max(60.0))
-        .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if state.messages.is_empty() {
-                ui.weak(shape_arabic("ابدأ محادثة مع الوكيل"));
-            }
-            for (index, msg) in state.messages.iter().enumerate() {
-                ui.push_id(index, |ui| {
-                    let user = msg.role == "user";
-                    let role = if user { "أنت" } else { "الوكيل" };
-                    let fill = if user { Color32::from_rgb(20, 55, 48) } else { Color32::from_rgb(24, 28, 36) };
-                    if user {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            chat_bubble(ui, msg, role, fill, &mut insert_asset, state.busy);
-                        });
-                    } else {
-                        chat_bubble(ui, msg, role, fill, &mut insert_asset, state.busy);
-                    }
-                });
-                ui.add_space(4.0);
-            }
-        });
-    if let Some(asset) = insert_asset {
-        state.dispatch_extension(ExtensionAction::InsertAsset { asset, remove_background: false });
-    }
-
-    ui.separator();
-    ScrollArea::vertical().id_salt("ms_studio_composer").auto_shrink([false, true]).show(ui, |ui| {
-        draw_quick_tools(state, ui);
-        draw_composer(state, ui);
-    });
-}
-
-fn chat_bubble(ui: &mut Ui, msg: &super::models::ChatMessage, role: &str, fill: Color32, insert_asset: &mut Option<AssetItem>, busy: bool) {
-    egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, Color32::from_rgb(42, 47, 58))).corner_radius(8).inner_margin(egui::Margin::same(9)).show(
-        ui,
-        |ui| {
-            ui.set_max_width((ui.available_width() * 0.86).max(60.0));
-            ui.vertical(|ui| {
-                ui.label(heading(role));
-                ui.label(RichText::new(shape_arabic(&msg.content)).font(crate::theme::arabic_regular(12.0)).color(Color32::WHITE));
-                ui.horizontal_wrapped(|ui| {
-                    if !msg.router.is_empty() {
-                        badge(ui, &msg.router);
-                    }
-                    for trace in &msg.tool_trace {
-                        badge(ui, trace);
-                    }
-                });
-                for asset in &msg.assets {
-                    studio_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            asset_icon(ui);
-                            ui.label(heading(asset_title(asset)));
-                        });
-                        if ui.add_enabled(!busy, primary_button("إدراج كـ Layer")).clicked() {
-                            *insert_asset = Some(asset.clone());
-                        }
-                    });
-                }
-            });
-        },
-    );
-}
-
-fn draw_composer(state: &mut MsStudioState, ui: &mut Ui) {
-    let resp = ui.add(
-        egui::TextEdit::multiline(&mut state.chat_input)
-            .font(crate::theme::arabic_regular(12.0))
-            .desired_rows(2)
-            .desired_width(f32::INFINITY)
-            .hint_text(shape_arabic("اكتب رسالتك")),
-    );
-    let send_clicked = ui
-        .horizontal(|ui| {
-            let send = ui.add_enabled(!state.busy && !state.chat_input.trim().is_empty(), primary_button("إرسال")).clicked();
-            if ui.button(shape_arabic("مسح")).clicked() {
-                state.messages.clear();
-                state.bump();
-            }
-            send
-        })
-        .inner;
-    let ctrl_enter = resp.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-    if (send_clicked || ctrl_enter) && !state.busy && !state.chat_input.trim().is_empty() {
-        state.send_chat();
-    }
-}
-
-fn draw_quick_tools(state: &mut MsStudioState, ui: &mut Ui) {
-    ui.horizontal_wrapped(|ui| {
-        if ui.small_button(shape_arabic("إرفاق Reference")).clicked() {
-            state.show_ref_input = !state.show_ref_input;
-            state.bump();
-        }
-        if ui.small_button(shape_arabic("DESIGN.md")).clicked() {
-            state.show_design_editor = !state.show_design_editor;
-            if state.show_design_editor {
-                state.request_load_design();
-            }
-            state.bump();
-        }
-        if ui.small_button(shape_arabic("حفظ الذوق")).clicked() {
-            state.show_taste_form = !state.show_taste_form;
-            state.bump();
-        }
-    });
-
-    if state.show_ref_input {
-        draw_reference_box(state, ui);
-    }
-    if state.show_design_editor {
-        draw_design_box(state, ui);
-    }
-    if state.show_taste_form {
-        draw_taste_box(state, ui);
-    }
-}
-
-fn draw_reference_box(state: &mut MsStudioState, ui: &mut Ui) {
-    egui::Frame::new().fill(Color32::from_rgb(35, 38, 44)).corner_radius(egui::CornerRadius::same(4)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.small(shape_arabic("مسار صورة المرجع (60/30/10 + OCR):"));
-        ui.add(egui::TextEdit::singleline(&mut state.reference_path).desired_width(f32::INFINITY));
-        if ui.add_enabled(!state.busy && !state.reference_path.trim().is_empty(), egui::Button::new(shape_arabic("تشغيل التحليل"))).clicked() {
-            state.request_analyze_reference();
-        }
-        if !state.reference_swatches.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for hex in &state.reference_swatches {
-                    if let Some(color) = parse_hex_color(hex) {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, egui::CornerRadius::same(3), color);
-                    }
-                    ui.small(hex);
-                }
-            });
-        }
-    });
-}
-
-fn draw_design_box(state: &mut MsStudioState, ui: &mut Ui) {
-    egui::Frame::new().fill(Color32::from_rgb(35, 38, 44)).corner_radius(egui::CornerRadius::same(4)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.small(shape_arabic("المشروع:"));
-            ui.add(egui::TextEdit::singleline(&mut state.project_slug).desired_width(110.0));
-            if ui.small_button(shape_arabic("تحميل")).clicked() {
-                state.request_load_design();
-            }
-            if ui.small_button(shape_arabic("حفظ")).clicked() {
-                state.request_save_design();
-            }
-        });
-        ui.add(egui::TextEdit::multiline(&mut state.design_md).desired_rows(4).desired_width(f32::INFINITY));
-    });
-}
-
-fn draw_taste_box(state: &mut MsStudioState, ui: &mut Ui) {
-    egui::Frame::new().fill(Color32::from_rgb(35, 38, 44)).corner_radius(egui::CornerRadius::same(4)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.small(shape_arabic("اسم الوصفة:"));
-        ui.add(egui::TextEdit::singleline(&mut state.taste_recipe_name).desired_width(f32::INFINITY));
-        ui.small(shape_arabic("الدرس / الذوق المحفوظ:"));
-        ui.add(egui::TextEdit::multiline(&mut state.taste_lesson_text).desired_rows(2).desired_width(f32::INFINITY));
-        if ui.add_enabled(!state.busy && !state.taste_recipe_name.trim().is_empty(), egui::Button::new(shape_arabic("حفظ وتعلّم الآن"))).clicked()
-        {
-            state.request_save_taste();
-        }
-    });
-}
-
 /// Renders the asset browser and cutout tools. Network work is delegated to the shared worker.
 pub(super) fn draw_assets_tab(state: &mut MsStudioState, ui: &mut Ui) {
     ui.horizontal(|ui| {
@@ -656,7 +481,7 @@ fn asset_icon(ui: &mut Ui) {
     ));
 }
 
-fn asset_title(asset: &AssetItem) -> &str {
+pub(super) fn asset_title(asset: &AssetItem) -> &str {
     if !asset.name.is_empty() {
         &asset.name
     } else if !asset.id.is_empty() {
@@ -716,7 +541,7 @@ fn format_font_label(family: &str, style: &str) -> String {
     if style.is_empty() || spaced.to_ascii_lowercase().contains(&style.to_ascii_lowercase()) { spaced } else { format!("{spaced} {style}") }
 }
 
-fn parse_hex_color(hex: &str) -> Option<Color32> {
+pub(super) fn parse_hex_color(hex: &str) -> Option<Color32> {
     let cleaned = hex.trim().trim_start_matches('#');
     if cleaned.len() != 6 || !cleaned.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
