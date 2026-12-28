@@ -2,7 +2,7 @@ name: Build MS-PhotoCraft (Windows)
 
 on:
   push:
-    branches: [feat/ms-studio-panel-audit-cli]
+    branches: [feat/ms-studio-panel-audit-cli, 003-ms-studio-chat-ux]
   workflow_dispatch:
     inputs:
       create_release:
@@ -54,6 +54,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ms-photocraft-win-x64
+          cache-on-failure: ${{ github.ref_name == '003-ms-studio-chat-ux' }}
 
       - name: Set build metadata
         shell: pwsh
@@ -62,6 +63,13 @@ jobs:
           $date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
           "PHOTOCRAFT_BUILD_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
           "PHOTOCRAFT_BUILD_DATE=$date" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Test MS Studio Panel regressions
+        if: github.ref_name == '003-ms-studio-chat-ux'
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p photocraft-ui-egui --lib ms_studio_panel --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "MS Studio Panel tests failed" }
 
       - name: Build MS-PhotoCraft desktop and CLI binaries (release)
         shell: pwsh

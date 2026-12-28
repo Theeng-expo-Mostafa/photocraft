@@ -95,6 +95,9 @@ pub(super) fn take(ui: &mut egui::Ui, rect: Rect) -> Option<OsFiles> {
 /// pass's.
 pub(super) fn open(app: &mut PhotocraftApp, ctx: &egui::Context, files: OsFiles) {
     let at = app.cursor_pos(ctx);
+    if crate::panels::ms_studio_panel::accept_reference_drop(app, at, &files.files) {
+        return;
+    }
     let mut to = app.drop_to(ctx, at);
     // The files go to the document the canvas shows there, which the drop activates, as a press does: on a pane of
     // Window › Arrange's n-up or Tile arrangement that pane's view; on the single canvas while the active document

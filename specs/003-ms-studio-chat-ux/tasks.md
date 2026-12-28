@@ -1,0 +1,11 @@
+# Tasks
+- [x] T001 Verify installed branch base and companion API baseline.
+- [x] T002 Audit layout, message state, reference worker, DESIGN.md and taste contract.
+- [x] T003 Write spec, research, plan and acceptance boundaries.
+- [ ] T004 Add regression coverage for stale status, reliable send and reference failure.
+- [ ] T005 Implement responsive history/composer and tools.
+- [ ] T006 Implement file picker and target-specific drag/drop.
+- [ ] T007 Validate reference response, display measured forensics, preserve project context.
+- [ ] T008 Correct design and taste acknowledgement boundaries.
+- [ ] T009 Verify diff and run Windows build/test on branch.
+- [ ] T010 Owner review before merge/release/install.
